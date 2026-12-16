@@ -3231,6 +3231,7 @@ void cartridge_sound_chip_init(void)
     vera_sound_chip_init();
 }
 
+#if USE_MMU_TRANSLATE
 /* ------------------------------------------------------------------------- */
 /* Perform MMU translation for simple cartridge RAM/ROM/FLASH mappings.
    This function returns a pointer to a continuous memory area where addr
@@ -3380,6 +3381,7 @@ void cartridge_mmu_translate(unsigned int addr, uint8_t **base, int *start, int 
             return;
     }
 }
+#endif
 
 /* ------------------------------------------------------------------------- */
 
@@ -3523,7 +3525,7 @@ int cartridge_snapshot_write_modules(struct snapshot_s *s)
             if (c128cartridge->snapshot_write(cart_ids[i], s) < 0) {
                 return -1;
             }
-            break;
+            continue;
         } else {
 
             switch (cart_ids[i]) {
@@ -3629,6 +3631,11 @@ int cartridge_snapshot_write_modules(struct snapshot_s *s)
                     break;
                 case CARTRIDGE_BLACKBOX8:
                     if (blackbox8_snapshot_write_module(s) < 0) {
+                        return -1;
+                    }
+                    break;
+                case CARTRIDGE_BLACKBOX9:
+                    if (blackbox9_snapshot_write_module(s) < 0) {
                         return -1;
                     }
                     break;
@@ -4158,7 +4165,7 @@ int cartridge_snapshot_read_modules(struct snapshot_s *s)
             if (c128cartridge->snapshot_read(cart_ids[i], s) < 0) {
                 return -1;
             }
-            break;
+            continue;
         } else {
 
             switch (cart_ids[i]) {
@@ -4264,6 +4271,11 @@ int cartridge_snapshot_read_modules(struct snapshot_s *s)
                     break;
                 case CARTRIDGE_BLACKBOX8:
                     if (blackbox8_snapshot_read_module(s) < 0) {
+                        goto fail2;
+                    }
+                    break;
+                case CARTRIDGE_BLACKBOX9:
+                    if (blackbox9_snapshot_read_module(s) < 0) {
                         goto fail2;
                     }
                     break;

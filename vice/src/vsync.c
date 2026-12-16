@@ -167,6 +167,10 @@ static volatile int update_thread_priority = 1;
 
 static int set_relative_speed(int val, void *param)
 {
+    /* same limits as the UI: 1-100000 percent or 1-100000 fps */
+    if (val < -100000 || val > 100000) {
+        return -1;
+    }
     if (val == 0) {
         val = 100;
         log_warning(vsync_log, "Setting speed to 0 is no longer supported - use warp instead.");
@@ -503,6 +507,7 @@ void vsync_do_end_of_line(void)
     CLOCK main_cpu_clock = maincpu_clk;
     CLOCK sync_clk_delta;
     double sync_emulated_ticks;
+    tick_t sync_emulated_whole_ticks;
 
     /* used to preserve the fractional ticks betwen calls */
     static double sync_emulated_ticks_offset;
@@ -574,11 +579,18 @@ void vsync_do_end_of_line(void)
             /* combine with leftover offset from last sync */
             sync_emulated_ticks += sync_emulated_ticks_offset;
 
-            /* calculate the ideal host tick representing the emulated tick */
-            sync_target_tick += sync_emulated_ticks;
+            /*
+             * Calculate the ideal host tick representing the emulated tick.
+             * Adding sync_emulated_ticks directly without conversion would
+             * calculate the sum as a double and the result may larger than what
+             * tick_t can hold, making that conversion UB. Calculated as tick_t
+             * we get the (fully defined) wrapping behaviour we want.
+             */
+            sync_emulated_whole_ticks = (tick_t)sync_emulated_ticks;
+            sync_target_tick += sync_emulated_whole_ticks;
 
             /* Preserve the fractional component for next time */
-            sync_emulated_ticks_offset = sync_emulated_ticks - (tick_t)sync_emulated_ticks;
+            sync_emulated_ticks_offset = sync_emulated_ticks - sync_emulated_whole_ticks;
 
             /*
              * How many host ticks to catch up with emulator?

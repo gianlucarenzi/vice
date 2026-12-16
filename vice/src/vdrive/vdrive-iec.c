@@ -130,6 +130,7 @@ static int iec_open_read_sequential(vdrive_t *vdrive, unsigned int secondary, un
     vdrive_alloc_buffer(p, BUFFER_SEQUENTIAL);
     p->bufptr = 2;
     p->record = 1;
+    p->blocks_read = 0;
 
     status = vdrive_read_sector(vdrive, p->buffer, track, sector);
     p->length = p->buffer[0] ? 0 : p->buffer[1];
@@ -138,6 +139,13 @@ static int iec_open_read_sequential(vdrive_t *vdrive, unsigned int secondary, un
 
     if (status != 0) {
         vdrive_iec_close(vdrive, secondary);
+        /* report read errors (20-29) as is and everything else as illegal t/s
+           because vdrive_read_sector returns not ready (74) for sectors
+           outside of the image file */
+        if (status < 0) {
+            status = CBMDOS_IPE_ILLEGAL_TRACK_OR_SECTOR;
+        }
+        vdrive_command_set_error(vdrive, status, track, sector);
         return SERIAL_ERROR;
     }
     return SERIAL_OK;
@@ -268,6 +276,8 @@ static int iec_open_write(vdrive_t *vdrive, unsigned int secondary,
             p->track = p->sector = 0;
         } else {
             if (p->readmode == CBMDOS_FAM_APPEND) {
+                unsigned int blocks = 0;
+
                 /* append mode */
                 /* allocate buffers */
                 vdrive_alloc_buffer(p, BUFFER_SEQUENTIAL);
@@ -297,8 +307,9 @@ static int iec_open_write(vdrive_t *vdrive, unsigned int secondary,
                 while (track) {
                     p->track = track;
                     p->sector = sector;
-                    if (vdrive_read_sector(vdrive, p->buffer, p->track, p->sector)) {
-                        /* couldn't read sector, report error and leave */
+                    if (++blocks > VDRIVE_MAX_CHAIN_BLOCKS
+                        || vdrive_read_sector(vdrive, p->buffer, p->track, p->sector)) {
+                        /* read error or chain limit, leave */
                         vdrive_free_buffer(p);
                         vdrive_command_set_error(vdrive, CBMDOS_IPE_ILLEGAL_TRACK_OR_SECTOR,
                             p->track, p->sector);
@@ -690,6 +701,12 @@ int vdrive_iec_open(vdrive_t *vdrive, const uint8_t *name, unsigned int length,
             status = SERIAL_ERROR;
             goto out;
         }
+        /* record length 0 is invalid and the REL code would divide by it */
+        if (slot && slot[SLOT_RECORD_LENGTH] == 0) {
+            vdrive_command_set_error(vdrive, CBMDOS_IPE_NO_RECORD, 0, 0);
+            status = SERIAL_ERROR;
+            goto out;
+        }
         /* At this point the record lengths are the same (or will be), so set
             them equal. */
         if (slot) {
@@ -954,6 +971,13 @@ static int iec_read_sequential(vdrive_t *vdrive, uint8_t *data,
 
     switch (p->mode) {
         case BUFFER_SEQUENTIAL:
+
+            /* don't read forever from a cyclic block chain */
+            if (++p->blocks_read > VDRIVE_MAX_CHAIN_BLOCKS) {
+                log_error(vdrive_iec_log, "File block chain too long, stopping.");
+                p->readmode = CBMDOS_FAM_EOF;
+                return SERIAL_EOF;
+            }
 
             track = (unsigned int)p->buffer[0];
             sector = (unsigned int)p->buffer[1];

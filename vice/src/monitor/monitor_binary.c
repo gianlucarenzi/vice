@@ -335,7 +335,8 @@ static unsigned char *write_string(uint8_t length, unsigned char *input, unsigne
 
 /*! \internal \brief Read 32bit little endian value from buffer to uint32 value */
 static uint32_t little_endian_to_uint32(unsigned char *input) {
-    return (input[3] << 24) + (input[2] << 16) + (input[1] << 8) + input[0];
+    return ((uint32_t)input[3] << 24) + ((uint32_t)input[2] << 16)
+           + ((uint32_t)input[1] << 8) + input[0];
 }
 
 /*! \internal \brief Read 16bit little endian value from buffer to uint16 value */
@@ -490,6 +491,7 @@ static void monitor_binary_response_register_info(uint32_t request_id, MEMSPACE 
     monitor_binary_response(response_size, e_MON_RESPONSE_REGISTER_INFO, e_MON_ERR_OK, request_id, response);
 
     lib_free(response);
+    lib_free(regs);
 }
 
 /*! \internal \brief called when the monitor is opened */
@@ -705,6 +707,7 @@ static void monitor_binary_process_condition_set(binary_command_t *command)
 
     if (parse_and_execute_line(cmd) != 0) {
         monitor_binary_error(e_MON_ERR_CMD_FAILURE, command->request_id);
+        lib_free(cmd);
         return;
     }
 
@@ -869,6 +872,7 @@ static void monitor_binary_process_registers_set(binary_command_t *command)
     MEMSPACE memspace;
     uint16_t count = little_endian_to_uint16(&body[1]);
 
+    /* quick check for reasonable commands */
     if (command->length < header_size + count * (3 + 1)) {
         monitor_binary_error(e_MON_ERR_CMD_INVALID_LENGTH, command->request_id);
         return;
@@ -886,13 +890,18 @@ static void monitor_binary_process_registers_set(binary_command_t *command)
 
     for (i = 0; i < count; i++) {
         uint8_t item_size = body_cursor[0];
-        uint8_t reg_id = body_cursor[1];
-        uint16_t reg_val = little_endian_to_uint16(&body_cursor[2]);
+        uint8_t reg_id;
+        uint16_t reg_val;
 
-        if (item_size < 3) {
+        /* exact check to guard against unreasonable commands */
+        if (item_size < 3 ||
+            (uint32_t)(body_cursor - body) + item_size + 1 > command->length) {
             monitor_binary_error(e_MON_ERR_CMD_INVALID_LENGTH, command->request_id);
             return;
         }
+
+        reg_id = body_cursor[1];
+        reg_val = little_endian_to_uint16(&body_cursor[2]);
 
         if (!mon_register_valid(memspace, (int)reg_id)) {
             monitor_binary_error(e_MON_ERR_OBJECT_MISSING, command->request_id);
@@ -976,6 +985,7 @@ static void monitor_binary_process_resource_get(binary_command_t *command)
     if( resource_name_length < 1 ||
         command->length < 1 + resource_name_length) {
         monitor_binary_error(e_MON_ERR_CMD_INVALID_LENGTH, command->request_id);
+        return;
     }
 
     /* Change if more fields added */
@@ -1223,6 +1233,7 @@ static void monitor_binary_process_registers_available(binary_command_t *command
 
     lib_free(response);
     lib_free(item_sizes);
+    lib_free(regs);
 }
 
 static void monitor_binary_screenshot_line_data(screenshot_t *screenshot, uint8_t *data,

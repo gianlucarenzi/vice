@@ -564,6 +564,7 @@ int magicdeskplus_bin_attach(const char *filename, uint8_t *rawcart) {
 int magicdeskplus_crt_attach(FILE *fd, uint8_t *rawcart, uint8_t revision) {
     crt_chip_header_t chip;
     int lastbank = 0;
+    int old_revision;
 
     if (revision > MAGICDESKPLUS_MAX_REV) {
         log_error(LOG_DEFAULT, "Invalid Magic Desk Plus revision %u.", revision);
@@ -595,10 +596,13 @@ int magicdeskplus_crt_attach(FILE *fd, uint8_t *rawcart, uint8_t revision) {
         /* min 33, max 64 banks */
         bankmask = 0x3f;
     }
+    /* common_attach needs the correct revision, restore old one on failure */
+    old_revision = magicdeskplus_revision;
+    set_magicdeskplus_revision(revision, NULL);
     if (magicdeskplus_common_attach() < 0) {
+        set_magicdeskplus_revision(old_revision, NULL);
         return -1;
     }
-    set_magicdeskplus_revision(revision, NULL);
     return 0;
 }
 
@@ -724,8 +728,20 @@ int magicdeskplus_snapshot_read_module(snapshot_t *s) {
         return -1;
     }
 
+    if ((bankmask & ~(MAXBANKS - 1)) || (revision > MAGICDESKPLUS_MAX_REV)) {
+        snapshot_module_close(m);
+        return -1;
+    }
+
+    /* the SRAM and EEPROM sizes depend on the revision */
+    set_magicdeskplus_revision(revision, NULL);
+
     /* SRAM */
     if (SMR_DW(m, &sram_size) < 0) {
+        snapshot_module_close(m);
+        return -1;
+    }
+    if (sram_size != (uint32_t)magicdeskplus_sram_size()) {
         snapshot_module_close(m);
         return -1;
     }
@@ -748,14 +764,15 @@ int magicdeskplus_snapshot_read_module(snapshot_t *s) {
         snapshot_module_close(m);
         return -1;
     }
+    if (eeprom_size != (uint32_t)magicdeskplus_eeprom_size()) {
+        snapshot_module_close(m);
+        return -1;
+    }
     if (eeprom_size) {
-        if (magicdeskplus_eeprom.data) {
-            lib_free(magicdeskplus_eeprom.data);
-        }
-        magicdeskplus_eeprom.data = lib_malloc(eeprom_size);
+        magicdeskplus_eeprom_init(eeprom_size);
         if (SMR_BA(m, magicdeskplus_eeprom.data, eeprom_size) < 0) {
             snapshot_module_close(m);
-            lib_free(magicdeskplus_eeprom.data);
+            magicdeskplus_eeprom_init(0);
             magicdeskplus_eeprom.data = NULL;
             return -1;
         }

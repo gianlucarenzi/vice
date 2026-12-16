@@ -237,6 +237,8 @@ static int set_cartridge_type(int val, void *param)
         case CARTRIDGE_VIC20_MEGACART:
         case CARTRIDGE_VIC20_MINIMON:
         case CARTRIDGE_VIC20_RABBIT:
+        case CARTRIDGE_VIC20_SUPEREXPANDER:
+        case CARTRIDGE_VIC20_MIKRO_ASSEMBLER:
         case CARTRIDGE_VIC20_FINAL_EXPANSION:
         case CARTRIDGE_VIC20_UM:
         case CARTRIDGE_VIC20_FP:
@@ -252,6 +254,7 @@ static int set_cartridge_type(int val, void *param)
         case CARTRIDGE_VIC20_4KB_A000:
         case CARTRIDGE_VIC20_8KB_A000:
         case CARTRIDGE_VIC20_4KB_B000:
+        case CARTRIDGE_VIC20_2KB_B000:
         case CARTRIDGE_VIC20_8KB_4000:
         case CARTRIDGE_VIC20_4KB_4000:
         case CARTRIDGE_VIC20_16KB_2000:
@@ -714,6 +717,7 @@ int cartridge_attach_image(int type, const char *filename)
 {
     uint8_t *rawcart;
     char *abs_filename;
+    char *name;
     int carttype = CARTRIDGE_NONE;
     int cartid = CARTRIDGE_NONE;
     int oldmain = CARTRIDGE_NONE;
@@ -749,6 +753,8 @@ int cartridge_attach_image(int type, const char *filename)
     }
     /* allocate temporary array */
     rawcart = lib_malloc(VIC20CART_IMAGE_LIMIT);
+    /* filename can belong to the cart that gets detached below */
+    name = lib_strdup(filename);
 
     DBG(("CART: cartridge_attach_image type: %d ID: %d", type, carttype));
 
@@ -795,14 +801,14 @@ int cartridge_attach_image(int type, const char *filename)
     }
 
     if (type == CARTRIDGE_CRT) {
-        DBG(("CART: attach CRT ID: %d '%s'", carttype, filename));
+        DBG(("CART: attach CRT ID: %d '%s'", carttype, name));
         cartid = crt_attach(abs_filename, rawcart);
         if (cartid == CARTRIDGE_NONE) {
             goto exiterror;
         }
         vic20cart_type = cartid;
     } else {
-        DBG(("CART: attach BIN ID: %d '%s'", carttype, filename));
+        DBG(("CART: attach BIN ID: %d '%s'", carttype, name));
         if (cart_bin_attach(carttype, abs_filename, rawcart) < 0) {
             goto exiterror;
         }
@@ -814,10 +820,11 @@ int cartridge_attach_image(int type, const char *filename)
     DBG(("CART: attach RAW ID: %d carttype: %d vic20cart_type:%d",
          cartid, carttype, vic20cart_type));
 
-    util_string_set(&cartfile, filename);
+    util_string_set(&cartfile, name);
     cartridge_attach(vic20cart_type, NULL);
 
     DBG(("CART: cartridge_attach_image type: %d ID: %d done.", type, carttype));
+    lib_free(name);
     lib_free(rawcart);
     log_message(LOG_DEFAULT, "CART: attached '%s' as ID %d.", abs_filename, carttype);
     lib_free(abs_filename);
@@ -825,6 +832,7 @@ int cartridge_attach_image(int type, const char *filename)
 
 exiterror:
     DBG(("CART: error"));
+    lib_free(name);
     lib_free(rawcart);
     log_message(LOG_DEFAULT, "CART: could not attach '%s'.", abs_filename);
     lib_free(abs_filename);

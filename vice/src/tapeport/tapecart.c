@@ -391,6 +391,11 @@ static void transfer_ptr_clamp(void)
 {
     // the pointer is allowed to point one byte beyond each of the buffers
     switch (transfer_ptr.region) {
+        case REGION_NONE:
+            /* can occur in a snapshot taken before the first mode change */
+            transfer_ptr.offset = 0;
+            break;
+
         case REGION_TRANSFER_BUFFER:
             if (transfer_ptr.offset > sizeof(transfer_buffer)) {
                 transfer_ptr.offset = sizeof(transfer_buffer);
@@ -1000,6 +1005,11 @@ static clock_t transmit_fast(clock_t delay,
                              transfer_ptr_t buffer, unsigned int length,
                              transfer_complete_t complete_callback)
 {
+    if (length == 0) {
+        /* the firmware sends no data at all for a length of 0 */
+        return dispatch_transfer_complete(complete_callback);
+    }
+
     transfer_remaining = length;
     transfer_ptr       = buffer;
     fasttx_state       = FASTTX_INIT;
@@ -1209,6 +1219,11 @@ static clock_t transmit_1bit(clock_t delay,
                              transfer_ptr_t buffer, unsigned int length,
                              transfer_complete_t complete_callback)
 {
+    if (length == 0) {
+        /* the firmware sends no data at all for a length of 0 */
+        return dispatch_transfer_complete(complete_callback);
+    }
+
     transfer_ptr       = buffer;
     transfer_remaining = length;
     transfer_bit       = 0;
@@ -2172,7 +2187,8 @@ static int save_tcrt(const char *filename, tapecart_memory_t *tcmem)
 /* update TCRT if updates enabled and changes pending */
 static void update_tcrt(void)
 {
-    if (tcrt_filename && tapecart_memory->changed && tapecart_update_tcrt) {
+    if (tcrt_filename && tapecart_memory &&
+        tapecart_memory->changed && tapecart_update_tcrt) {
         save_tcrt(tcrt_filename, tapecart_memory);
     }
 }
@@ -2668,6 +2684,9 @@ static int tapecart_read_snapshot(int port, struct snapshot_s *s)
     /* restore the levels set by the tapecart */
     set_sense(sense_out_state);
     set_write(write_out_state);
+
+    lib_free(tcrt_filename);
+    tcrt_filename = NULL;
 
     transfer_ptr_clamp();
     return snapshot_module_close(m);

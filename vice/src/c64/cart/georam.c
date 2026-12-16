@@ -33,6 +33,7 @@
 #include "archdep.h"
 #include "cartio.h"
 #include "cartridge.h"
+#include "cartridge_banks.h"
 #include "cmdline.h"
 #include "export.h"
 #include "lib.h"
@@ -193,6 +194,29 @@ int georam_cart_enabled(void)
     return georam_enabled;
 }
 
+/* Read a byte from GeoRAM DRAM at the given linear address.
+ * `addr` is (bank << 16) | offset. */
+static uint8_t georam_ram_read(unsigned int addr)
+{
+    return georam_ram[addr];
+}
+
+/* Write a byte to GeoRAM DRAM at the given linear address.
+ * `addr` is (bank << 16) | offset. */
+static void georam_ram_write(unsigned int addr, uint8_t value)
+{
+    georam_ram[addr] = value;
+}
+
+/* Bank registry entry for the GeoRAM DRAM. */
+static cart_bank_info_t georam_bank_info = {
+    "geo",              /* prefix */
+    0,                  /* num_banks -- set on enable/resize */
+    georam_ram_read,
+    georam_ram_write,
+    NULL                /* next -- managed by registry */
+};
+
 static uint8_t georam_io1_read(uint16_t addr)
 {
     uint8_t retval;
@@ -336,6 +360,7 @@ static int set_georam_enabled(int value, void *param)
         georam_io2_list_item = NULL;
         export_remove(&export_res);
         georam_enabled = 0;
+        cartridge_bank_unregister(&georam_bank_info);
     }
     if (!georam_enabled && val) {
         if (georam_activate() < 0) {
@@ -361,6 +386,8 @@ static int set_georam_enabled(int value, void *param)
         georam_io1_list_item = io_source_register(&georam_io1_device);
         georam_io2_list_item = io_source_register(&georam_io2_device);
         georam_enabled = 1;
+        georam_bank_info.num_banks = (int)((unsigned int)georam_size >> 16);
+        cartridge_bank_register(&georam_bank_info);
     }
     return 0;
 }
@@ -395,6 +422,8 @@ static int set_georam_size(int val, void *param)
         georam_size_kb = val;
         georam_size = georam_size_kb << 10;
         georam_activate();
+        georam_bank_info.num_banks = (int)((unsigned int)georam_size >> 16);
+        cartridge_bank_register(&georam_bank_info);
     } else {
         georam_size_kb = val;
         georam_size = georam_size_kb << 10;
@@ -510,6 +539,7 @@ int georam_resources_init(void)
 
 void georam_resources_shutdown(void)
 {
+    cartridge_bank_unregister(&georam_bank_info);
     lib_free(georam_filename);
     georam_filename = NULL;
 }
@@ -702,6 +732,7 @@ int georam_read_snapshot_module(snapshot_t *s)
     uint8_t vmajor, vminor;
     snapshot_module_t *m;
     uint32_t size;
+    uint8_t regs[2];
 
     m = snapshot_module_open(s, snap_module_name, &vmajor, &vminor);
 
@@ -734,15 +765,24 @@ int georam_read_snapshot_module(snapshot_t *s)
         goto fail;
     }
 
-    set_georam_size((int)size, NULL);
+    if (set_georam_size((int)size, NULL) < 0) {
+        goto fail;
+    }
 
     if (!georam_enabled) {
         set_georam_enabled(1, NULL);
     }
 
-    if (SMR_BA(m, georam, sizeof(georam)) < 0 || SMR_BA(m, georam_ram, georam_size) < 0) {
+    if (SMR_BA(m, regs, sizeof(regs)) < 0 || SMR_BA(m, georam_ram, georam_size) < 0) {
         goto fail;
     }
+
+    /* reject manipulated snapshots that would cause OOB accesses */
+    if ((regs[0] > 63) || (regs[1] >= (georam_size_kb / 16))) {
+        goto fail;
+    }
+    georam[0] = regs[0];
+    georam[1] = regs[1];
 
     snapshot_module_close(m);
     georam_enabled = 1;
