@@ -90,24 +90,20 @@ static void keyset_joystick_toggle_action(ui_action_map_t *self)
  *
  * \param[in]   self    action map
  */
-static void mouse_grab_toggle_action(ui_action_map_t *self)
+static void mouse_grab_set_title(int mouse)
 {
     GtkWidget *window;
     gchar      title[256];
-    int        mouse = 0;
-
-    resources_get_int("Mouse", &mouse);
-    mouse = !mouse;
-    resources_set_int("Mouse", mouse);
 
     if (mouse) {
-        gchar *name = vhk_gtk_get_accel_label_by_action(self->action);
+        gchar *name = vhk_gtk_get_accel_label_by_action(ACTION_MOUSE_GRAB_TOGGLE);
+
         g_snprintf(title, sizeof(title),
                    "VICE (%s) (Use %s to disable mouse grab)",
-                   machine_get_name(), name);
+                   machine_get_name(), name != NULL ? name : "the mouse grab hotkey");
         g_free(name);
     } else {
-       g_snprintf(title, sizeof(title), "VICE (%s)", machine_get_name());
+        g_snprintf(title, sizeof(title), "VICE (%s)", machine_get_name());
     }
 
     window = ui_get_main_window_by_index(PRIMARY_WINDOW);
@@ -118,6 +114,17 @@ static void mouse_grab_toggle_action(ui_action_map_t *self)
     if (window != NULL) {
         gtk_window_set_title(GTK_WINDOW(window), title);
     }
+}
+
+static void mouse_grab_toggle_action(ui_action_map_t *self)
+{
+    int mouse = 0;
+
+    resources_get_int("Mouse", &mouse);
+    mouse = !mouse;
+    resources_set_int("Mouse", mouse);
+
+    mouse_grab_set_title(mouse);
     vhk_gtk_set_check_item_blocked_by_action(self->action, mouse);
 }
 
@@ -159,6 +166,10 @@ void actions_joystick_setup_ui(void)
     resources_get_int("Mouse", &enabled);
     vhk_gtk_set_check_item_blocked_by_action(ACTION_MOUSE_GRAB_TOGGLE,
                                              (gboolean)enabled);
+    if (enabled) {
+        /* the window was titled when -mouse was given, before the hotkeys were loaded: no accelerator label yet */
+        mouse_grab_set_title(enabled);
+    }
 
     /* swap joysticks */
     if (ui_action_is_valid(ACTION_SWAP_CONTROLPORT_TOGGLE)) {

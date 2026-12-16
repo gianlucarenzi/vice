@@ -38,5 +38,6 @@ void ui_machine_window_init(void);
 void ui_mouse_grab_pointer(void);
 void ui_mouse_ungrab_pointer(void);
 void ui_set_ignore_mouse_hide(gboolean state);
+void ui_machine_window_connect_vera(GtkWidget *window);
 
 #endif /* VICE_UIMACHINEWINDOW_H */

@@ -55,6 +55,8 @@
 #include "opengl_renderer.h"
 #endif
 
+#include "hotkeys.h"
+#include "kbd.h"
 #include "lightpen.h"
 #include "log.h"
 #include "machine.h"
@@ -124,6 +126,22 @@ static int host_delta_origin_y = 0.0;
  */
 static int _mouse_still_frames = 0;
 
+/** \brief The VERA window (uivera.c), once it has connected its input: it shows the picture the mouse is used on, so while it is on the screen the
+ *         pointer is captured in it, whichever of the two windows has the keyboard focus.
+ */
+static GtkWidget *vera_toplevel = NULL;
+
+static void vera_set_cursor(gboolean hidden);
+
+/** \brief The window the pointer is captured in: the VERA window if it is shown, else the primary window */
+static GtkWidget *capture_toplevel(void)
+{
+    if (vera_toplevel != NULL && gtk_widget_get_mapped(vera_toplevel)) {
+        return vera_toplevel;
+    }
+    return ui_get_window_by_index(PRIMARY_WINDOW);
+}
+
 /** \brief Mouse warp for each platform.
  */
 static void warp(int x, int y)
@@ -151,7 +169,7 @@ static void warp(int x, int y)
 
 #else /* xlib */
 
-    GtkWidget *gtk_widget = ui_get_window_by_index(PRIMARY_WINDOW);
+    GtkWidget *gtk_widget = capture_toplevel();
     GdkWindow *gdk_window = gtk_widget_get_window(gtk_widget);
     Display *display = GDK_DISPLAY_XDISPLAY(gdk_window_get_display(gdk_window));
 
@@ -275,6 +293,12 @@ static gboolean event_box_motion_cb(GtkWidget *widget,
     /* printf("mouse move %f, %f  (%f, %f)\n", motion->x, motion->y, motion->x_root, motion->y_root); fflush(stdout); */
 
     if (enable_capture) {
+
+        if (gtk_widget_get_toplevel(widget) != capture_toplevel()) {
+            /* the capture is in the other window (the VERA one): this motion is not measured from its centre */
+            pthread_mutex_unlock(&canvas->lock);
+            return FALSE;
+        }
 
         /* mouse movement, translate motion into window coordinates */
         int widget_x, widget_y;
@@ -806,7 +830,7 @@ void ui_mouse_grab_pointer(void)
         return;
     }
 
-    window = ui_get_window_by_index(PRIMARY_WINDOW);
+    window = capture_toplevel();
 
     if (!window) {
         /* Probably mouse grab via config or command line, we'll grab it later via on_focus_in_event(). */
@@ -867,15 +891,127 @@ void ui_mouse_grab_pointer(void)
 #endif
 
     mouse_host_capture(warp_x, warp_y);
+    vera_set_cursor(capture_toplevel() == vera_toplevel);
 }
 
 /** \brief  Ungrab the mouse pointer when it was grabbed before */
 void ui_mouse_ungrab_pointer(void)
 {
     mouse_host_uncapture();
+    vera_set_cursor(FALSE);
 
     /* Make the mouse appear as though it had been moved */
     _mouse_still_frames = 0;
+}
+
+
+/*
+ * The VERA window (uivera.c) is where the picture the mouse and keyboard are used on is shown, but it is a window of its own. It passes its input
+ * to the primary window's handlers: the keys through kbd_connect_handlers() (and the accelerators, so the hotkeys work there too), the pointer
+ * through the callbacks above, with the capture (warp back to the middle, hidden pointer) in the VERA window while it is shown.
+ */
+
+/** \brief The pointer of the VERA window is hidden while it is captured there */
+static void vera_set_cursor(gboolean hidden)
+{
+    GdkWindow *gdk_window;
+    GdkCursor *cursor = NULL;
+
+    if (vera_toplevel == NULL || (gdk_window = gtk_widget_get_window(vera_toplevel)) == NULL) {
+        return;
+    }
+    if (hidden) {
+        cursor = gdk_cursor_new_from_name(gtk_widget_get_display(vera_toplevel), "none");
+    }
+    gdk_window_set_cursor(gdk_window, cursor);
+    if (cursor != NULL) {
+        g_object_unref(cursor);
+    }
+}
+
+static gboolean vera_has_capture(GtkWidget *widget)
+{
+    return enable_capture && vera_toplevel != NULL && gtk_widget_get_toplevel(widget) == capture_toplevel();
+}
+
+static gboolean vera_motion_cb(GtkWidget *widget, GdkEvent *event, gpointer user_data)
+{
+    video_canvas_t *canvas = ui_get_canvas_for_window(PRIMARY_WINDOW);
+
+    /* without the capture the motion would only move the light pen of the primary window's picture */
+    if (canvas == NULL || !vera_has_capture(widget)) {
+        return FALSE;
+    }
+    return event_box_motion_cb(widget, event, canvas);
+}
+
+static gboolean vera_button_cb(GtkWidget *widget, GdkEvent *event, gpointer user_data)
+{
+    video_canvas_t *canvas = ui_get_canvas_for_window(PRIMARY_WINDOW);
+
+    return canvas != NULL ? event_box_mouse_button_cb(widget, event, canvas) : FALSE;
+}
+
+static gboolean vera_scroll_cb(GtkWidget *widget, GdkEvent *event, gpointer user_data)
+{
+    return event_box_scroll_cb(widget, event, NULL);
+}
+
+/** \brief The pointer left the window (the warp back to the middle triggers these too: only a real crossing counts) */
+static gboolean vera_cross_cb(GtkWidget *widget, GdkEvent *event, gpointer user_data)
+{
+    GdkEventCrossing *crossing = (GdkEventCrossing *)event;
+
+    if (event->type == GDK_LEAVE_NOTIFY && crossing->mode == GDK_CROSSING_NORMAL && _mouse_enabled && vera_has_capture(widget)
+        && gtk_window_has_toplevel_focus(GTK_WINDOW(widget))) {
+        ui_mouse_grab_pointer();
+    }
+    return FALSE;
+}
+
+/* the VERA window appears or goes away: the capture moves to it or back to the primary window */
+static gboolean vera_map_cb(GtkWidget *widget, GdkEvent *event, gpointer user_data)
+{
+    ui_mouse_grab_pointer();
+    return FALSE;
+}
+
+/* the focus is the primary window's business too (ui.c): the pointer is captured while either of the two has it */
+static gboolean vera_focus_in_cb(GtkWidget *widget, GdkEventFocus *event, gpointer user_data)
+{
+    ui_mouse_grab_pointer();
+    return FALSE;
+}
+
+static gboolean vera_focus_out_cb(GtkWidget *widget, GdkEventFocus *event, gpointer user_data)
+{
+    ui_mouse_ungrab_pointer();
+    return FALSE;
+}
+
+/** \brief Connect the input of the VERA window \a window to the primary window's handlers
+ *
+ * \param[in]   window  the VERA window (a GtkWindow)
+ */
+void ui_machine_window_connect_vera(GtkWidget *window)
+{
+    vera_toplevel = window;
+
+    /* the keys, and the accelerators of the hotkeys (Alt+M gives the pointer back) */
+    vhk_gtk_init_accelerators(window);
+    kbd_connect_handlers(window, NULL);
+
+    gtk_widget_add_events(window, GDK_POINTER_MOTION_MASK | GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_SCROLL_MASK
+                                  | GDK_LEAVE_NOTIFY_MASK | GDK_FOCUS_CHANGE_MASK);
+    g_signal_connect_unlocked(window, "motion-notify-event", G_CALLBACK(vera_motion_cb), NULL);
+    g_signal_connect_unlocked(window, "button-press-event", G_CALLBACK(vera_button_cb), NULL);
+    g_signal_connect_unlocked(window, "button-release-event", G_CALLBACK(vera_button_cb), NULL);
+    g_signal_connect_unlocked(window, "scroll-event", G_CALLBACK(vera_scroll_cb), NULL);
+    g_signal_connect_unlocked(window, "leave-notify-event", G_CALLBACK(vera_cross_cb), NULL);
+    g_signal_connect(window, "map-event", G_CALLBACK(vera_map_cb), NULL);
+    g_signal_connect(window, "unmap-event", G_CALLBACK(vera_map_cb), NULL);
+    g_signal_connect(window, "focus-in-event", G_CALLBACK(vera_focus_in_cb), NULL);
+    g_signal_connect(window, "focus-out-event", G_CALLBACK(vera_focus_out_cb), NULL);
 }
 
 #endif

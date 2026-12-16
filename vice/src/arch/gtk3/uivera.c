@@ -45,6 +45,7 @@
 #include <string.h>
 
 #include "vera.h"
+#include "uimachinewindow.h"
 #include "uivera.h"
 
 #define VERA_WIDTH  640
@@ -304,6 +305,8 @@ static void create_window(void)
     create_cairo_area();
 #endif
     g_signal_connect(vera_window, "delete-event", G_CALLBACK(on_delete), NULL);
+    /* the keys and the mouse are those of the primary window (uimachinewindow.c) */
+    ui_machine_window_connect_vera(vera_window);
 }
 
 /* UI thread: the window follows the card */
