@@ -937,11 +937,20 @@ static gboolean vera_has_capture(GtkWidget *widget)
 static gboolean vera_motion_cb(GtkWidget *widget, GdkEvent *event, gpointer user_data)
 {
     video_canvas_t *canvas = ui_get_canvas_for_window(PRIMARY_WINDOW);
+    static const GdkEvent *last_event = NULL;
+    static guint32 last_time;
 
     /* without the capture the motion would only move the light pen of the primary window's picture */
     if (canvas == NULL || !vera_has_capture(widget)) {
         return FALSE;
     }
+    /* with the pointer grabbed GTK hands this window the same motion twice (once as the grab's widget, once as the parent of the picture): the movement is
+     * added up, so counting it twice would make the pointer of the guest twice as fast */
+    if (event == last_event && event->type == GDK_MOTION_NOTIFY && ((GdkEventMotion *)event)->time == last_time) {
+        return FALSE;
+    }
+    last_event = event;
+    last_time = event->type == GDK_MOTION_NOTIFY ? ((GdkEventMotion *)event)->time : 0;
     return event_box_motion_cb(widget, event, canvas);
 }
 
