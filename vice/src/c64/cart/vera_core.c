@@ -65,6 +65,7 @@
 #include "vera_compat.h"
 #include "vera_core.h"
 #include "vera_video.h"
+#include "vebra_blit.h"
 
 #if defined(_WIN32)
 #define fseeko fseeko64
@@ -142,6 +143,30 @@ unsigned int vera_core_get_video_version(void)
 
 /* 128 KB VRAM — not cleared on soft chip reset, only on power-on */
 static UBYTE vera_vram[VERA_VRAM_SIZE];
+
+/* VEBRA (Versatile Embedded Blitter Retro Adapter) is this same board loaded with the
+ * blit-0.1 bitstream (fpga-vera/blit-0.1 of VERA_ATARI_PBI): the same 32 registers, the same
+ * video generator, layers, sprites, palette and SPI, but no audio, no composite output and no
+ * FX (only transparent writes, 4-bit mode and the 16-bit hop), a power-on desktop, and a
+ * 1 bpp blitter in the registers $1B-$1D.  It replaces the VERA 48.0.1 bitstream when the host
+ * asks for it (vera_core_set_vebra() before the power-on); what differs is switched by
+ * vebra_mode. */
+static int vebra_mode = FALSE;
+
+/* VEBRA: vera_vram[] above $1FA00 is what the video shows there (the palette RAM and the
+ * sprite attribute RAM), which only the CPU writes; the blitter reaches the RAM under them,
+ * kept here.  The CPU writes both and reads this one. */
+#define VEBRA_TOP_BASE 0x1FA00u
+static UBYTE vebra_top[VERA_VRAM_SIZE - VEBRA_TOP_BASE];
+
+/* the byte DATA0/DATA1 read at addr */
+static UBYTE vera_vram_peek(ULONG addr)
+{
+    addr &= 0x1FFFFu;
+    if (vebra_mode && addr >= VEBRA_TOP_BASE)
+        return vebra_top[addr - VEBRA_TOP_BASE];
+    return vera_vram[addr];
+}
 
 /* Two independent address ports.
  * ADDRx registers address the port selected by CTRL.ADDRSEL.
@@ -411,7 +436,7 @@ static void vera_advance(int p)
 
 static void vera_refresh_prefetch(int p)
 {
-    vera_rddata[p] = vera_vram[VERA_FULL_ADDR(p)];
+    vera_rddata[p] = vera_vram_peek(VERA_FULL_ADDR(p));
 }
 
 static UBYTE vera_fx_cache_get_byte(int index)
@@ -570,6 +595,8 @@ static void vera_fx_write_data(ULONG address, int addr_nibble, UBYTE value)
     {
         vera_vram[address & 0x1FFFFu] = value;
     }
+    if (vebra_mode && (address & 0x1FFFFu) >= VEBRA_TOP_BASE)       /* the CPU writes the RAM too */
+        vebra_top[(address & 0x1FFFFu) - VEBRA_TOP_BASE] = vera_vram[address & 0x1FFFFu];
 }
 
 static void vera_fx_affine_prefetch(void)
@@ -1159,11 +1186,202 @@ static void vera_update_irq(void)
 
 static void vera_audio_update_aflow(void)
 {
+    if (vebra_mode)                     /* no audio FIFO: bit 3 of ISR is the blitter's */
+    {
+        vera_update_irq();
+        return;
+    }
     if (vera_pcm_fifo_count < (VERA_AUDIO_FIFO_SIZE / 4u))
         vera_isr |= VERA_AUDIO_AFLOW_MASK;
     else
         vera_isr &= ~VERA_AUDIO_AFLOW_MASK;
     vera_update_irq();
+}
+
+/* ------------------------------------------------------------------ */
+/* VEBRA: the blit-0.1 bitstream                                        */
+/* ------------------------------------------------------------------ */
+
+#define VEBRA_VERSION_MAJOR 0u          /* DCSEL 63: 'V', 0, 1, 2 (top.v VERSION_*) */
+#define VEBRA_VERSION_MINOR 1u
+#define VEBRA_VERSION_BUILD 2u
+#define VEBRA_BLIT_IFACE    1u          /* DCSEL 61: interface, capabilities, registers */
+#define VEBRA_BLIT_CAPS     0x7Fu       /* blitter, pattern, copy, IRQ, desktop, list, line */
+#define VEBRA_BLIT_NREGS    VEBRA_BLT_NREGS
+
+static VEBRA_BLT_t vebra_blt;
+static int vebra_dc_video_written = FALSE;     /* the CPU has written DC_VIDEO since power-on */
+
+/* the RAM of the blitter: the word at waddr, and the byte lanes of a write */
+static uint32_t vebra_ram_read32(void *ctx, uint32_t waddr)
+{
+    ULONG a = ((ULONG)waddr << 2) & 0x1FFFCu;
+
+    (void)ctx;
+    if (a >= VEBRA_TOP_BASE)
+        return (uint32_t)vebra_top[a - VEBRA_TOP_BASE] |
+               (uint32_t)vebra_top[a - VEBRA_TOP_BASE + 1] << 8 |
+               (uint32_t)vebra_top[a - VEBRA_TOP_BASE + 2] << 16 |
+               (uint32_t)vebra_top[a - VEBRA_TOP_BASE + 3] << 24;
+    return (uint32_t)vera_vram[a] | (uint32_t)vera_vram[a + 1] << 8 |
+           (uint32_t)vera_vram[a + 2] << 16 | (uint32_t)vera_vram[a + 3] << 24;
+}
+
+static void vebra_ram_write(void *ctx, uint32_t waddr, unsigned lanes, uint8_t data)
+{
+    ULONG a = ((ULONG)waddr << 2) & 0x1FFFCu;
+    unsigned i;
+
+    (void)ctx;
+    if (a >= VEBRA_TOP_BASE)            /* under the palette and the sprite attributes: not the picture */
+    {
+        for (i = 0; i < 4; i++)
+            if (lanes & (1u << i))
+                vebra_top[a - VEBRA_TOP_BASE + i] = data;
+        return;
+    }
+    if (VERA_VIDEO_VramWrite(a, a + 3u))        /* the picture changes: the renderer is told first */
+        vera_video_version++;
+    for (i = 0; i < 4; i++)
+        if (lanes & (1u << i))
+            vera_vram[a + i] = data;
+}
+
+/* The desktop is painted: layer 0 and the VGA output on, unless the CPU set DC_VIDEO itself. */
+static void vebra_boot_finished(void)
+{
+    if (vebra_dc_video_written)
+        return;
+    vera_dc[0][0] = (UBYTE)((vera_dc[0][0] & 0x6Cu) | 0x10u | 0x01u);
+    vera_video_version++;
+}
+
+/* Bring the blitter up to the time of the VERA clock (25 MHz, from the CPU cycles). */
+static void vebra_sync(void)
+{
+    unsigned ev;
+
+    vera_time_sync();
+    ev = VEBRA_BLT_Run(&vebra_blt, vera_time_now);
+    if (ev & VEBRA_BLT_EV_BOOT)
+        vebra_boot_finished();
+    if (ev & VEBRA_BLT_EV_DONE)         /* blit done: ISR / IEN bit 3 */
+    {
+        vera_isr |= 0x08u;
+        vera_update_irq();
+    }
+}
+
+/* FPGA power-on: the registers of the blitter, and the desktop starts */
+static void vebra_power_on(void)
+{
+    VEBRA_BLT_mem_t mem;
+
+    mem.ctx = NULL;
+    mem.read32 = vebra_ram_read32;
+    mem.write = vebra_ram_write;
+    memset(vebra_top, 0, sizeof(vebra_top));
+    vebra_dc_video_written = FALSE;
+    vera_time_sync();
+    VEBRA_BLT_Init(&vebra_blt, &mem, vera_time_now);
+}
+
+/* Reads of $09-$0C by DCSEL and of the blitter window; returns FALSE for what is as in the
+ * VeraX16.  The FX registers do not exist: DCSEL 2 has FX_CTRL (three bits) and the release, every
+ * other DCSEL not listed reads the release 'V', major, minor, build (top.v). */
+static int vebra_read_reg(int offset, int no_side_effects, UBYTE *out)
+{
+    int dcsel = (vera_ctrl >> 1) & 0x3F;
+
+    if (offset >= 0x09 && offset <= 0x0C)
+    {
+        switch (dcsel)
+        {
+        case 0x00:
+        case 0x01:
+            *out = vera_dc[dcsel][offset - 0x09];
+            return TRUE;
+        case 0x02:
+            if (offset == 0x09)
+            {
+                *out = (UBYTE)((fx_transparency_enabled << 7) | (fx_16bit_hop << 3) | (fx_4bit_mode << 2));
+                return TRUE;
+            }
+            break;
+        case 0x3E:                      /* the family: 'B', 'L', 'I', 'T' */
+            *out = (UBYTE)"BLIT"[offset - 0x09];
+            return TRUE;
+        case 0x3D:                      /* the blitter: interface, capabilities, registers, 0 */
+            *out = (offset == 0x09) ? VEBRA_BLIT_IFACE :
+                   (offset == 0x0A) ? VEBRA_BLIT_CAPS :
+                   (offset == 0x0B) ? VEBRA_BLIT_NREGS : 0x00u;
+            return TRUE;
+        default:
+            break;
+        }
+        *out = (offset == 0x09) ? (UBYTE)'V' :
+               (offset == 0x0A) ? (UBYTE)VEBRA_VERSION_MAJOR :
+               (offset == 0x0B) ? (UBYTE)VEBRA_VERSION_MINOR : (UBYTE)VEBRA_VERSION_BUILD;
+        return TRUE;
+    }
+    if (offset >= 0x1B && offset <= 0x1D)
+    {
+        uint8_t saved = vebra_blt.idx;
+
+        *out = VEBRA_BLT_Read(&vebra_blt, (unsigned)offset);
+        if (no_side_effects)            /* a debugger read does not step the index */
+            vebra_blt.idx = saved;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* Writes of $09-$0C by DCSEL, of the layers and of the blitter window */
+static int vebra_write_reg(int offset, UBYTE byte, int dcsel)
+{
+    if (offset >= 0x09 && offset <= 0x0C)
+    {
+        switch (dcsel)
+        {
+        case 0x00:
+            if (offset == 0x09)
+            {
+                vera_dc[0][0] = byte & 0x73u;           /* sprites, layers 1 and 0, output mode */
+                vebra_dc_video_written = TRUE;
+            }
+            else
+                vera_dc[0][offset - 0x09] = byte;
+            break;
+        case 0x01:
+            vera_dc[1][offset - 0x09] = byte;
+            break;
+        case 0x02:
+            if (offset == 0x09)                         /* FX_CTRL: transparent writes, 16-bit hop, 4-bit mode */
+            {
+                fx_transparency_enabled = (byte >> 7) & 1;
+                fx_16bit_hop = (byte >> 3) & 1;
+                fx_4bit_mode = (byte >> 2) & 1;
+            }
+            break;
+        default:
+            break;                                      /* no other register exists */
+        }
+        return TRUE;
+    }
+    if (offset >= 0x0D && offset <= 0x1A)
+    {
+        UBYTE *layer = offset >= 0x14 ? vera_l1 : vera_l0;
+        int r = (offset >= 0x14 ? offset - 0x14 : offset - 0x0D);
+
+        layer[r] = (r == 4 || r == 6) ? (UBYTE)(byte & 0x0Fu) : byte;   /* the high bits of the scrolls */
+        return TRUE;
+    }
+    if (offset >= 0x1B && offset <= 0x1D)
+    {
+        VEBRA_BLT_Write(&vebra_blt, (unsigned)offset, byte);
+        return TRUE;
+    }
+    return FALSE;
 }
 
 /* One 25 MHz clock for everything (top.v: clk = clk25). VGA (DC_VIDEO
@@ -1306,7 +1524,7 @@ static void vera_maybe_trigger_line_irq(void)
         return;
 
     /* composer.v: interlaced = video_output_mode[1] (DC_VIDEO bit 1) */
-    if ((vera_dc[0][0] & 0x02u) != 0)
+    if (!vebra_mode && (vera_dc[0][0] & 0x02u) != 0)
     {
         if ((vera_scanline_raw >> 1) == (vera_irqline >> 1))
             vera_isr |= 0x02u;
@@ -1693,6 +1911,11 @@ static void vera_pcm_dac_tick(void)
 
 static void vera_pcm_sync(void)
 {
+    if (vebra_mode)                     /* no audio: this is where the blitter catches up with the time */
+    {
+        vebra_sync();
+        return;
+    }
     vera_time_sync();
     if (vera_time_now - vera_pcm_done > 512ull * 100000u)
         vera_pcm_done = vera_time_now - 512ull * 100000u;   /* at most ~2 s at once */
@@ -1743,7 +1966,7 @@ static void vera_chip_reset(const char *caller)
 
     /* DC defaults */
     memset(vera_dc, 0, sizeof(vera_dc));
-    vera_dc[0][0] = 0x08;   /* DC_VIDEO: line_interlace_mode resets to 1 (top.v) */
+    vera_dc[0][0] = vebra_mode ? 0x00 : 0x08;   /* DC_VIDEO: line_interlace_mode resets to 1 (top.v); VEBRA: video off until the desktop is painted */
     vera_dc[0][1] = 128;    /* DC_HSCALE = 128 (1:1) */
     vera_dc[0][2] = 128;    /* DC_VSCALE = 128 (1:1) */
     /* DC secondary defaults (DCSEL=1 bank) */
@@ -1780,6 +2003,11 @@ static void vera_chip_reset(const char *caller)
 
     memset(vera_l0, 0, sizeof(vera_l0));
     memset(vera_l1, 0, sizeof(vera_l1));
+    if (vebra_mode)
+    {
+        vera_l0[0] = 0x04;              /* layer 0: bitmap, 1 bpp (top.v) */
+        vera_l0[2] = 0x01;              /* tile base 0, 640 pixels wide */
+    }
 
     vera_audio_ctrl = 0;
     vera_audio_rate = 0;
@@ -1862,6 +2090,8 @@ static void vera_power_on(const char *caller, unsigned int config_ms)
     }
 
     vera_chip_reset(caller);
+    if (vebra_mode)
+        vebra_power_on();
     vera_start_config_delay(config_ms);
 
     /* a new chip: IRQ_N released, whatever the host did with the line */
@@ -1905,6 +2135,14 @@ static UBYTE vera_read_reg(int offset, int no_side_effects)
     int addrsel = vera_ctrl & 0x01;
     int dcsel   = (vera_ctrl >> 1) & 0x3F;
 
+    if (vebra_mode)
+    {
+        UBYTE value;
+
+        vebra_sync();                   /* the blitter up to now: BUSY, ISR bit 3, the RAM */
+        if (vebra_read_reg(offset, no_side_effects, &value))
+            return value;
+    }
     if (offset == 0x07 || (offset >= 0x1B && offset <= 0x1D))
         vera_pcm_sync();                /* ISR AFLOW, FIFO status as of now */
 
@@ -2109,7 +2347,7 @@ static int vera_write_changes_picture(int offset)
                     (fx_2bit_poke_mode && fx_addr1_mode != FX_MODE_NORMAL)) ? 1 : 0;
         ULONG addr = VERA_FULL_ADDR(port);
 
-        if ((addr & ~0x3Fu) == VERA_PSG_REG_BASE)
+        if (!vebra_mode && (addr & ~0x3Fu) == VERA_PSG_REG_BASE)
             return FALSE;
         /* FX writes reach at most the aligned 32-bit word (cache write) */
         addr &= 0x1FFFCu;
@@ -2122,6 +2360,8 @@ static int vera_write_changes_picture(int offset)
 
 static void vera_write_reg(int offset, UBYTE byte)
 {
+    if (vebra_mode)
+        vebra_sync();                   /* the blitter up to now, with the old registers */
     if (offset >= 0x1B && offset <= 0x1D)
         vera_pcm_sync();                /* the audio up to now, with the old settings */
     if (vera_write_changes_picture(offset))
@@ -2241,13 +2481,15 @@ static void vera_write_reg(int offset, UBYTE byte)
         break;
     case 0x07:  /* ISR — writing 1 clears VSYNC/LINE/SPRCOL only (HDL: bits 2:0);
                  * AFLOW (bit 3) and the collision bits (7:4) are not clearable */
-        vera_isr &= (UBYTE)~(byte & 0x07u);
+        vera_isr &= (UBYTE)~(byte & (vebra_mode ? 0x0Fu : 0x07u));   /* VEBRA: bit 3 is the blitter's and clears */
         vera_update_irq();
         break;
     case 0x08:
         vera_irqline = (vera_irqline & 0x0100u) | byte;
         break;
     default:
+        if (vebra_mode && vebra_write_reg(offset, byte, dcsel))
+            break;
         /* DCSEL-muxed: offsets 0x09-0x0C */
         if (offset >= 0x09 && offset <= 0x0C)
         {
@@ -2430,6 +2672,18 @@ void vera_core_power_on(const char *caller, unsigned int config_ms)
     vera_power_on(caller, config_ms);
 }
 
+/* The bitstream of the board: 0 = VERA 48.0.1, 1 = VEBRA (blit-0.1).  The host
+ * sets it before vera_core_power_on(). */
+void vera_core_set_vebra(int vebra)
+{
+    vebra_mode = vebra ? TRUE : FALSE;
+}
+
+int vera_core_is_vebra(void)
+{
+    return vebra_mode;
+}
+
 UBYTE vera_core_read(int offset, int no_side_effects)
 {
     UBYTE val;
@@ -2538,6 +2792,8 @@ void vera_core_get_regsnap(VERA_RegSnap *s)
     memcpy(s->dc, vera_dc, sizeof(s->dc));
     memcpy(s->l0,  vera_l0,    7);
     memcpy(s->l1,  vera_l1,    7);
+    if (vebra_mode && (s->dc[0][0] & 0x03u) != 0x01u)
+        s->dc[0][0] &= (UBYTE)~0x03u;   /* the VGA is the only output: any other mode is video off */
 }
 
 const UBYTE *vera_core_get_vram_ptr(void)
@@ -2774,6 +3030,8 @@ vim:ts=4:sw=4:
 
 void vera_core_sound_mix(int16_t *buffer, int frames, unsigned int channels)
 {
+    if (vebra_mode)                     /* no audio: the codec pins are driven, silent */
+        return;
     vera_sound_mix(buffer, frames * (int)channels, channels, 2);
 }
 
@@ -2787,7 +3045,7 @@ void vera_core_sound_mix(int16_t *buffer, int frames, unsigned int channels)
  * bus is dropped on load. */
 
 #define VERA_STATE_MAGIC   0x56455241u     /* "VERA" */
-#define VERA_STATE_VERSION 1u
+#define VERA_STATE_VERSION 2u     /* 2: the VEBRA mode, its RAM under the palette and its blitter */
 
 typedef struct {
     UBYTE *buf;         /* NULL: only count */
@@ -2942,6 +3200,67 @@ static void vera_state_walk(VERA_StateIO *io)
     VERA_STATE_INT(io, vera_sd_is_idle);
     VERA_STATE_INT(io, vera_sd_is_initialized);
     VERA_STATE_INT(io, vera_sd_selected);
+
+    /* VEBRA: the mode itself, the RAM under the palette and the sprite attributes, and the
+     * blitter with the power-on desktop.  The time of the blitter is not saved: it goes on
+     * from the VERA clock of the machine that loads the state. */
+    VERA_STATE_INT(io, vebra_mode);
+    VERA_STATE_INT(io, vebra_dc_video_written);
+    vera_state_bytes(io, vebra_top, sizeof(vebra_top));
+    {
+        VEBRA_BLT_t *b = &vebra_blt;
+
+        vera_state_bytes(io, &b->idx, 1);
+        vera_state_u32(io, &b->dst);
+        vera_state_u32(io, &b->src);
+        vera_state_bytes(io, &b->dbit, 1);
+        vera_state_bytes(io, &b->sbit, 1);
+        VERA_STATE_UINT(io, b->dpitch, uint16_t);
+        VERA_STATE_UINT(io, b->spitch, uint16_t);
+        VERA_STATE_UINT(io, b->wm1, uint16_t);
+        VERA_STATE_UINT(io, b->hm1, uint16_t);
+        vera_state_bytes(io, &b->rop, 1);
+        vera_state_bytes(io, &b->smode, 1);
+        vera_state_bytes(io, &b->rev, 1);
+        vera_state_bytes(io, &b->line, 1);
+        vera_state_bytes(io, &b->ymaj, 1);
+        vera_state_bytes(io, &b->k, 1);
+        vera_state_bytes(io, &b->phase, 1);
+        vera_state_u32(io, &b->pat);
+        VERA_STATE_INT(io, b->state);
+        vera_state_u32(io, &b->da);
+        vera_state_u32(io, &b->sa);
+        VERA_STATE_UINT(io, b->tot, uint16_t);
+        vera_state_bytes(io, &b->shamt, 1);
+        vera_state_bytes(io, &b->neg, 1);
+        VERA_STATE_UINT(io, b->nrm1, uint16_t);
+        vera_state_bytes(io, &b->lmask, 1);
+        vera_state_bytes(io, &b->rmask, 1);
+        VERA_STATE_UINT(io, b->cnt, uint16_t);
+        VERA_STATE_UINT(io, b->rows, uint16_t);
+        vera_state_bytes(io, &b->prow, 1);
+        vera_state_bytes(io, &b->first, 1);
+        vera_state_bytes(io, &b->prime, 1);
+        vera_state_bytes(io, &b->fun, 1);
+        vera_state_bytes(io, &b->m_cur, 1);
+        vera_state_bytes(io, &b->need_dst, 1);
+        vera_state_bytes(io, &b->fast, 1);
+        vera_state_bytes(io, &b->rowdone, 1);
+        vera_state_bytes(io, &b->wdata, 1);
+        VERA_STATE_UINT(io, b->lp, uint16_t);
+        vera_state_bytes(io, &b->lgo, 1);
+        vera_state_bytes(io, &b->lend, 1);
+        vera_state_bytes(io, &b->lact, 1);
+        vera_state_bytes(io, &b->minor, 1);
+        vera_state_bytes(io, &b->lb, 1);
+        vera_state_bytes(io, &b->held, 1);
+        vera_state_bytes(io, &b->nbyte, 1);
+        VERA_STATE_UINT(io, b->err, uint16_t);
+        vera_state_u32(io, &b->baddr);
+        vera_state_u32(io, &b->rdword);
+        vera_state_bytes(io, &b->done_pulse, 1);
+        VERA_STATE_INT(io, b->boot);
+    }
 }
 
 size_t vera_core_state_size(void)
@@ -2989,6 +3308,15 @@ int vera_core_state_load(const UBYTE *buf, size_t len)
     vera_sd_clear_response();
     vera_psg_last_left = 0;
     vera_psg_last_right = 0;
+
+    /* VEBRA: the blitter goes on from now, on the RAM of this machine */
+    if (vebra_mode)
+    {
+        vebra_blt.mem.ctx = NULL;
+        vebra_blt.mem.read32 = vebra_ram_read32;
+        vebra_blt.mem.write = vebra_ram_write;
+        vebra_blt.now = vera_time_now;
+    }
 
     /* the picture is all new, the IRQ line follows ISR & IEN */
     vera_video_version++;

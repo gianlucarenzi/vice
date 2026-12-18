@@ -489,7 +489,11 @@ void VERA_VIDEO_SpriteDrawCounts(const UBYTE *vram, int ly, UBYTE draw_n[128])
     int i;
 
     memset(draw_n, 0, 128);
-    for (i = 0; i < 128 && tf < SPRITE_CLOCKS; i++, tf++) {
+    /* sprite_renderer.v of the VEBRA looks at a sprite every third clock (the attribute RAM goes
+     * through registers: 3 phases), the one of the VERA 48.0.1 every clock */
+    const unsigned int step = vera_core_is_vebra() ? 3u : 1u;
+
+    for (i = 0; i < 128 && tf < SPRITE_CLOCKS; i++, tf += step) {
         ULONG addr = 0x1FC00u + (ULONG)i * 8u;
         UBYTE attr6 = vram[addr + 6];
         UBYTE attr7 = vram[addr + 7];
@@ -502,7 +506,9 @@ void VERA_VIDEO_SpriteDrawCounts(const UBYTE *vram, int ly, UBYTE draw_n[128])
 
         if (((attr6 >> 2) & 3) == 0) continue;           /* disabled */
         if (((ly - y) & 0x3FF) >= height) continue;      /* sprite_on_line (10-bit ydiff) */
-        ts = tf > rfree ? tf : rfree;                    /* SF_START_RENDER */
+        ts = tf;                                         /* SF_START_RENDER, on the finder's phase */
+        if (rfree > ts)
+            ts += ((rfree - ts + step - 1u) / step) * step;
         if (ts >= SPRITE_CLOCKS) break;
         tf = ts;
         t = ts + 2;                                      /* START, then IDLE */

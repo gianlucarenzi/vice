@@ -46,6 +46,12 @@ extern int vera_core_enabled;
    not driven for config_ms milliseconds (the iCE40 loads its bitstream) */
 void vera_core_power_on(const char *caller, unsigned int config_ms);
 
+/* The bitstream of the board: 0 = VERA 48.0.1 (default), 1 = VEBRA (blit-0.1:
+   1 bpp blitter, power-on desktop, no audio, no FX).  Set it before
+   vera_core_power_on(). */
+void vera_core_set_vebra(int vebra);
+int vera_core_is_vebra(void);
+
 /* register access, offset 0..31 */
 UBYTE vera_core_read(int offset, int no_side_effects);
 void vera_core_write(int offset, UBYTE byte);

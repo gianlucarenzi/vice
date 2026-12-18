@@ -41,6 +41,13 @@
 
     The chip is the one of the VeraX16 PBI card of atari800 (vera_core.c,
     vera_video.c); this file is the bus of the C64.
+
+    VEBRA (Versatile Embedded Blitter Retro Adapter): the same board with the
+    blit-0.1 bitstream, selected with -vebra (resource VERAVebra) instead of
+    the VERA 48.0.1 one: a 640x480 1 bpp screen with a desktop painted at
+    power-on, a 2D blitter in the registers $1B-$1D, no audio and no FX
+    (vebra_blit.c).  The card is the same: the registers, the select latch
+    and the GeoRAM of 256 KB.
 */
 
 #include "vice.h"
@@ -88,6 +95,7 @@ static int vera_base_address = 0xdf00;
 static char *vera_sdcard_name = NULL;
 static int vera_psg_volume = 100;
 static int vera_debug_level = 0;
+static int vera_vebra = 0;              /* VEBRA: the board with the blit-0.1 bitstream, no audio, no FX */
 
 /* runtime */
 static int vera_initialized = 0;        /* vera_init(): alarm and IRQ line exist */
@@ -324,6 +332,11 @@ int vera_cart_enabled(void)
     return vera_enabled;
 }
 
+int vera_cart_is_vebra(void)
+{
+    return vera_vebra;
+}
+
 /* The card carries a GeoRAM of 256 KB: window $de00-$deff, registers
    exactly at $dffe/$dfff (no mirrors: the VERA latch is at $dffd), with
    VERA at $df00-$df1f.  Always active, independent of the latch.  Enabled
@@ -344,7 +357,7 @@ static void vera_georam(int on)
         if (!en) {
             if (resources_set_int("GEORAM", 1) == 0) {
                 vera_georam_on = 1;
-                log_message(vera_log, "GeoRAM %d KB of the VERA card enabled", VERA_GEORAM_KB);
+                log_message(vera_log, "GeoRAM %d KB of the %s card enabled", VERA_GEORAM_KB, vera_vebra ? "VEBRA" : "VERA");
             }
         }
     } else if (!on) {
@@ -371,12 +384,13 @@ static int set_vera_enabled(int value, void *param)
         vera_core_enabled = TRUE;
         vera_core_set_debuglevel(vera_debug_level);
         vera_core_set_psg_volume(vera_psg_volume);
-        vera_core_power_on("C64 VERA card inserted", VERA_CONFIG_MS);
+        vera_core_set_vebra(vera_vebra);
+        vera_core_power_on(vera_vebra ? "C64 VEBRA card inserted" : "C64 VERA card inserted", VERA_CONFIG_MS);
         if (vera_sdcard_name != NULL && *vera_sdcard_name != '\0') {
             vera_core_sdcard_attach(vera_sdcard_name);
         }
         vera_enabled = 1;
-        vera_sound_chip.chip_enabled = 1;
+        vera_sound_chip.chip_enabled = vera_vebra ? 0 : 1;      /* the VEBRA has no audio */
         sound_state_changed = TRUE;     /* open the output again, in stereo */
         if (vera_initialized) {
             vera_start();
@@ -406,6 +420,38 @@ static int set_vera_enabled(int value, void *param)
         }
     }
     return 0;
+}
+
+/* VERAVebra: the bitstream of the board.  Changing it with the card in is a
+   new FPGA configuration: the card is taken out and put in again (power-on:
+   VRAM and registers are lost, as on the board). */
+static int set_vera_vebra(int val, void *param)
+{
+    int on = val ? 1 : 0;
+    int old = vera_enabled;
+
+    if (on == vera_vebra) {
+        return 0;
+    }
+    if (old) {
+        set_vera_enabled(0, NULL);
+    }
+    vera_vebra = on;
+    if (old) {
+        set_vera_enabled(1, NULL);
+    }
+    return 0;
+}
+
+/* -vebra: the card with the VEBRA bitstream; +vebra: with the VERA one */
+static int cmdline_vebra(const char *value, void *extra_param)
+{
+    int on = vice_ptr_to_int(extra_param);
+
+    if (resources_set_int("VERAVebra", on) < 0) {
+        return -1;
+    }
+    return on ? resources_set_int("VERA", 1) : 0;
 }
 
 static int set_vera_base(int val, void *param)
@@ -512,6 +558,8 @@ static const resource_int_t resources_int[] = {
       &vera_enabled, set_vera_enabled, NULL },
     { "VERAbase", 0xdf00, RES_EVENT_NO, NULL,
       &vera_base_address, set_vera_base, NULL },
+    { "VERAVebra", 0, RES_EVENT_NO, NULL,
+      &vera_vebra, set_vera_vebra, NULL },
     { "VERAPSGVolume", 100, RES_EVENT_NO, NULL,
       &vera_psg_volume, set_vera_psg_volume, NULL },
     { "VERADebugLevel", 0, RES_EVENT_NO, NULL,
@@ -544,6 +592,12 @@ static const cmdline_option_t cmdline_options[] =
     { "+vera", SET_RESOURCE, CMDLINE_ATTRIB_NONE,
       NULL, NULL, "VERA", (resource_value_t)0,
       NULL, "Disable the VERA video card" },
+    { "-vebra", CALL_FUNCTION, CMDLINE_ATTRIB_NONE,
+      cmdline_vebra, (void *)1, NULL, NULL,
+      NULL, "Enable the VEBRA (Versatile Embedded Blitter Retro Adapter): the VERA board with the blit-0.1 bitstream (1 bpp 640x480 screen with a power-on desktop, 2D blitter, no audio, no FX), with its GeoRAM 256 KB" },
+    { "+vebra", CALL_FUNCTION, CMDLINE_ATTRIB_NONE,
+      cmdline_vebra, (void *)0, NULL, NULL,
+      NULL, "The card is the VERA with its 48.0.1 bitstream (default)" },
     { "-verabase", SET_RESOURCE, CMDLINE_ATTRIB_NEED_ARGS,
       NULL, NULL, "VERAbase", NULL,
       "<Base address>", "Base address of the VERA video card. (0xDF00: IO2 $DF00-$DF1F, default, with the GeoRAM 256 KB of the card; 0xDE00: IO1, no GeoRAM)" },
@@ -559,6 +613,19 @@ static const cmdline_option_t cmdline_options[] =
     { "-verarenderer", CALL_FUNCTION, CMDLINE_ATTRIB_NEED_ARGS,
       cmdline_vera_renderer, NULL, NULL, NULL,
       "<exact|fast|auto>", "VERA picture: exact = every line of every frame rendered as the chip does; fast = lines kept until something they show changes; auto (default) = exact while it costs at most half a frame on this PC and the emulator keeps up with real time, else fast (tried again every 10 s)" },
+    /* the same options under the name of the VEBRA: -vebra, -vebrabase, ... (no -vebrapsgvolume: it has no audio) */
+    { "-vebrabase", SET_RESOURCE, CMDLINE_ATTRIB_NEED_ARGS,
+      NULL, NULL, "VERAbase", NULL,
+      "<Base address>", "Base address of the VEBRA card, as -verabase. (0xDF00: IO2 $DF00-$DF1F, default, with the GeoRAM 256 KB of the card; 0xDE00: IO1, no GeoRAM)" },
+    { "-vebrasdcard", SET_RESOURCE, CMDLINE_ATTRIB_NEED_ARGS,
+      NULL, NULL, "VERASDCardImage", NULL,
+      "<Name>", "Raw SD card image on the SPI port of the VEBRA, as -verasdcard" },
+    { "-vebradebuglevel", SET_RESOURCE, CMDLINE_ATTRIB_NEED_ARGS,
+      NULL, NULL, "VERADebugLevel", NULL,
+      "<Level>", "Log level of the VEBRA emulation, as -veradebuglevel (0: errors, 1: events, 2: every register access)" },
+    { "-vebrarenderer", CALL_FUNCTION, CMDLINE_ATTRIB_NEED_ARGS,
+      cmdline_vera_renderer, NULL, NULL, NULL,
+      "<exact|fast|auto>", "Picture of the VEBRA, as -verarenderer" },
     CMDLINE_LIST_END
 };
 
@@ -641,7 +708,7 @@ static int vera_dump(void)
 {
     int i;
 
-    mon_out("VERA at $%04X, %s ($DFFD), IRQ %s\n", (unsigned int)vera_base_address,
+    mon_out("%s at $%04X, %s ($DFFD), IRQ %s\n", vera_vebra ? "VEBRA" : "VERA", (unsigned int)vera_base_address,
             vera_selected ? "selected" : "deselected", vera_irq_level ? "asserted" : "released");
     for (i = 0; i < VERA_CORE_REG_COUNT; i++) {
         mon_out("%s%02X", (i & 15) ? " " : (i ? "\n" : ""), vera_core_read(i, 1));
@@ -662,12 +729,16 @@ static int vera_dump(void)
    ARRAY | state    | the chip state, VRAM included (vera_core_state_save, since 0.1)
    BYTE  | selected | $DFFD latch, VERA selected (since 0.2; older snapshots: 1)
 
+   Since 0.3 the chip state is version 2 of vera_core.c: it also holds the VEBRA mode, the RAM
+   under its palette and its blitter; the state of a snapshot of 0.2 or older is of another size and
+   is refused (the module is incompatible).
+
    The SD card image is not in the snapshot: VERASDCardImage stays as it is.
  */
 
 static const char snap_module_name[] = "CARTVERA";
 #define SNAP_MAJOR   0
-#define SNAP_MINOR   2
+#define SNAP_MINOR   3
 
 int vera_snapshot_write_module(snapshot_t *s)
 {
@@ -750,6 +821,14 @@ int vera_snapshot_read_module(snapshot_t *s)
         if (rc < 0) {
             snapshot_set_error(SNAPSHOT_MODULE_INCOMPATIBLE);
             return -1;
+        }
+        if (vera_core_is_vebra() != vera_vebra) {      /* the state is of the other bitstream: the card follows it */
+            vera_vebra = vera_core_is_vebra();
+            vera_sound_chip.chip_enabled = vera_vebra ? 0 : 1;
+            sound_state_changed = TRUE;
+            if (vera_ui_enabled != NULL) {
+                vera_ui_enabled(1);
+            }
         }
         if (alarm_delta == 0 || alarm_delta > VERA_HOST_PERIOD) {
             alarm_delta = VERA_HOST_PERIOD;

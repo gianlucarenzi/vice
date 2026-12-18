@@ -7,6 +7,7 @@
 /*
  * $VICERES VERA              x64 x64sc xscpu64 x128
  * $VICERES VERAbase          x64 x64sc xscpu64 x128
+ * $VICERES VERAVebra         x64 x64sc xscpu64 x128
  * $VICERES VERASDCardImage   x64 x64sc xscpu64 x128
  * $VICERES VERAPSGVolume     x64 x64sc xscpu64 x128
  * $VICERES VERADebugLevel    x64 x64sc xscpu64 x128
@@ -99,6 +100,7 @@ GtkWidget *settings_vera_widget_create(GtkWidget *parent)
     GtkWidget *enable;
     GtkWidget *sdcard;
     GtkWidget *volume;
+    GtkWidget *vebra;
 
     grid = gtk_grid_new();
     gtk_grid_set_column_spacing(GTK_GRID(grid), 8);
@@ -130,6 +132,10 @@ GtkWidget *settings_vera_widget_create(GtkWidget *parent)
 
     add_row(options_grid, 3, "Log level",
             vice_gtk3_resource_combo_int_new("VERADebugLevel", debug_levels));
+
+    vebra = vice_gtk3_resource_check_button_new("VERAVebra",
+                                                "VEBRA (blit-0.1 bitstream: 1 bpp blitter, no audio, no FX; the card is reset)");
+    gtk_grid_attach(GTK_GRID(options_grid), vebra, 0, 4, 2, 1);
 
     gtk_grid_attach(GTK_GRID(grid), options_grid, 0, 1, 1, 1);
 

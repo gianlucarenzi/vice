@@ -316,6 +316,7 @@ static gboolean update_visibility(gpointer data)
         if (vera_window == NULL) {
             create_window();
         }
+        gtk_window_set_title(GTK_WINDOW(vera_window), vera_cart_is_vebra() ? "VEBRA [C64]" : "VERA [C64]");
         gtk_widget_show_all(vera_window);
     } else if (vera_window != NULL) {
         gtk_widget_hide(vera_window);
