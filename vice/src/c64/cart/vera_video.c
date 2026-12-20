@@ -910,6 +910,8 @@ int VERA_VIDEO_VramWrite(ULONG lo, ULONG hi)
     int layer, py, w;
     ULONG b, last;
 
+    if (vera_core_is_veraqd())
+        return 0;                       /* every line is rendered again: nothing is cached */
     vera_vram_wcount++;
     vera_core_get_regsnap(&rs);
     video = rs.dc[0][0];
@@ -975,6 +977,85 @@ int VERA_VIDEO_VramWrite(ULONG lo, ULONG hi)
 }
 
 /* ------------------------------------------------------------------
+ * VERAQD (the qd-0.1 bitstream): mono_video.v.  The picture is a bitmap of 640x480 pixels at 1 bpp
+ * from word fb_base of the VRAM (taken at the start of the frame), 80 bytes a row, bit 7 the leftmost
+ * pixel; pixel 0 is col0 and pixel 1 col1 (12 bit RGB); a cursor of 16x16 (image and mask of 32 bytes
+ * each, two bytes a row, at word cur_ptr * 4) is taken at every line and shows through its mask: mask 1
+ * the image pixel, mask 0 and image 1 the bitmap inverted, else the bitmap.  Output only in mode 1 (any
+ * other mode is video off: the same blue as the VERA's).  No layers, sprites, palette, nor the line
+ * cache of the others: a line of this is 80 bytes, it is rendered at every line.
+ * (The same code as vera_video.c of the atari800.)
+ * ------------------------------------------------------------------ */
+static unsigned vera_qd_fb_base = 0;
+
+static uint32_t vera_qd_rgb(unsigned c)
+{
+    unsigned r = (c >> 8) & 15u, g = (c >> 4) & 15u, b = c & 15u;
+
+    return 0xFF000000u | ((uint32_t)(r * 17u) << 16) | ((uint32_t)(g * 17u) << 8) | (uint32_t)(b * 17u);
+}
+
+static void vera_qd_line(int py, int xstart)
+{
+    VERA_QDView v;
+    const UBYTE *vram = vera_core_get_vram_ptr();
+    uint32_t *row = vera_fb + (size_t)py * VERA_W;
+    UBYTE bits[80];
+    uint32_t c0, c1;
+    unsigned wa;
+    int x, k;
+
+    if (py < 0 || py >= VERA_H)
+        return;
+    if (xstart < 0)
+        xstart = 0;
+    vera_fb_dirty = 1;
+    vera_core_get_qd_view(&v);
+    if (py == 0)
+        vera_qd_fb_base = v.fb_base;
+    if (v.mode != 1u) {
+        for (x = xstart; x < VERA_W; x++)
+            row[x] = 0xFF0000FFu;
+        return;
+    }
+    c0 = vera_qd_rgb(v.col0);
+    c1 = vera_qd_rgb(v.col1);
+    wa = (vera_qd_fb_base + 20u * (unsigned)py) & 0x7FFFu;
+    for (k = 0; k < 20; k++) {
+        unsigned a = ((wa + (unsigned)k) & 0x7FFFu) << 2;
+
+        memcpy(bits + 4 * k, vram + a, 4);
+    }
+    for (x = xstart; x < VERA_W; x++)
+        row[x] = ((bits[x >> 3] >> (7 - (x & 7))) & 1u) ? c1 : c0;
+
+    if (v.cur_en) {
+        int cr = py - v.cur_y;
+
+        if (cr >= 0 && cr < 16) {
+            unsigned base = (v.cur_ptr & 0x7FF0u) << 2;
+            unsigned d = ((unsigned)vram[(base + 2u * (unsigned)cr) & 0x1FFFFu] << 8) |
+                         vram[(base + 2u * (unsigned)cr + 1u) & 0x1FFFFu];
+            unsigned m = ((unsigned)vram[(base + 32u + 2u * (unsigned)cr) & 0x1FFFFu] << 8) |
+                         vram[(base + 32u + 2u * (unsigned)cr + 1u) & 0x1FFFFu];
+            int i;
+
+            for (i = 0; i < 16; i++) {
+                int px = v.cur_x + i, bit = 15 - i, dd, mm, fbp, pix;
+
+                if (px < xstart || px >= VERA_W)
+                    continue;
+                dd = (int)((d >> bit) & 1u);
+                mm = (int)((m >> bit) & 1u);
+                fbp = (bits[px >> 3] >> (7 - (px & 7))) & 1;
+                pix = mm ? dd : (dd ? !fbp : fbp);
+                row[px] = pix ? c1 : c0;
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------
  * Public: compose and display one VERA frame.
  * ------------------------------------------------------------------ */
 void VERA_VIDEO_Reset(void)
@@ -1000,6 +1081,11 @@ void VERA_VIDEO_Scanline(UWORD scanline)
 {
     unsigned int version;
 
+    if (vera_core_is_veraqd()) {
+        if (scanline < VERA_H)
+            vera_qd_line((int)scanline, 0);
+        return;
+    }
     if (vera_sprite_pending_any)
         vera_sprite_flush();
     version = vera_core_get_video_version();
@@ -1038,6 +1124,10 @@ void VERA_VIDEO_Recolor(UWORD scanline, UWORD xstart)
     int ax0, ax1, ay0, ay1, start, end;
     size_t row;
 
+    if (vera_core_is_veraqd()) {
+        vera_qd_line(py, (int)xstart);
+        return;
+    }
     if (!vera_core_enabled || py < 0 || py >= VERA_H)
         return;
 
@@ -1131,6 +1221,10 @@ static int vera_midline_recompose(int py, int xstart)
 
 void VERA_VIDEO_Midline(UWORD scanline, UWORD xstart)
 {
+    if (vera_core_is_veraqd()) {
+        vera_qd_line((int)scanline, (int)xstart);
+        return;
+    }
     if (vera_midline_recompose((int)scanline, (int)xstart))
         return;
     render_scanline_range((int)scanline, (int)xstart, VERA_W);

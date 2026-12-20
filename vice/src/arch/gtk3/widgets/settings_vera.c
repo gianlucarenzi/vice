@@ -8,6 +8,7 @@
  * $VICERES VERA              x64 x64sc xscpu64 x128
  * $VICERES VERAbase          x64 x64sc xscpu64 x128
  * $VICERES VERAVebra         x64 x64sc xscpu64 x128
+ * $VICERES VERAQD            x64 x64sc xscpu64 x128
  * $VICERES VERASDCardImage   x64 x64sc xscpu64 x128
  * $VICERES VERAPSGVolume     x64 x64sc xscpu64 x128
  * $VICERES VERADebugLevel    x64 x64sc xscpu64 x128
@@ -59,6 +60,18 @@ static const vice_gtk3_combo_entry_int_t debug_levels[] = {
 /** \brief  Reference to the grid of the settings that need the card */
 static GtkWidget *options_grid = NULL;
 
+/** \brief  A board is the VERA, the VEBRA or the VERAQD: turning one on turns the other off
+ *
+ * \param[in]   widget      the check button that was toggled
+ * \param[in]   user_data   the other one
+ */
+static void on_board_toggled(GtkWidget *widget, gpointer user_data)
+{
+    if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget))) {
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(user_data), FALSE);
+    }
+}
+
 
 /** \brief  Handler for the "toggled" event of the enable widget
  *
@@ -101,6 +114,7 @@ GtkWidget *settings_vera_widget_create(GtkWidget *parent)
     GtkWidget *sdcard;
     GtkWidget *volume;
     GtkWidget *vebra;
+    GtkWidget *veraqd;
 
     grid = gtk_grid_new();
     gtk_grid_set_column_spacing(GTK_GRID(grid), 8);
@@ -136,6 +150,13 @@ GtkWidget *settings_vera_widget_create(GtkWidget *parent)
     vebra = vice_gtk3_resource_check_button_new("VERAVebra",
                                                 "VEBRA (blit-0.1 bitstream: 1 bpp blitter, no audio, no FX; the card is reset)");
     gtk_grid_attach(GTK_GRID(options_grid), vebra, 0, 4, 2, 1);
+
+    veraqd = vice_gtk3_resource_check_button_new("VERAQD",
+                                                 "VERAQD (qd-0.1 bitstream: QuickDraw engine, 1 bpp, cursor, no audio, no FX; the card is reset)");
+    gtk_grid_attach(GTK_GRID(options_grid), veraqd, 0, 5, 2, 1);
+
+    g_signal_connect(G_OBJECT(vebra), "toggled", G_CALLBACK(on_board_toggled), veraqd);
+    g_signal_connect(G_OBJECT(veraqd), "toggled", G_CALLBACK(on_board_toggled), vebra);
 
     gtk_grid_attach(GTK_GRID(grid), options_grid, 0, 1, 1, 1);
 

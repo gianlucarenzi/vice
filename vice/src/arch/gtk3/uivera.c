@@ -42,6 +42,7 @@
 #endif
 
 #include <gtk/gtk.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "vera.h"
@@ -316,7 +317,12 @@ static gboolean update_visibility(gpointer data)
         if (vera_window == NULL) {
             create_window();
         }
-        gtk_window_set_title(GTK_WINDOW(vera_window), vera_cart_is_vebra() ? "VEBRA [C64]" : "VERA [C64]");
+        {
+            char title[32];
+
+            snprintf(title, sizeof(title), "%s [C64]", vera_cart_board_name());
+            gtk_window_set_title(GTK_WINDOW(vera_window), title);
+        }
         gtk_widget_show_all(vera_window);
     } else if (vera_window != NULL) {
         gtk_widget_hide(vera_window);

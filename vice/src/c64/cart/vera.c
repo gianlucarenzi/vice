@@ -48,6 +48,13 @@
     power-on, a 2D blitter in the registers $1B-$1D, no audio and no FX
     (vebra_blit.c).  The card is the same: the registers, the select latch
     and the GeoRAM of 256 KB.
+
+    VERAQD: the same board with the qd-0.1 bitstream, selected with -veraqd
+    (resource VERAQD): a 640x480 1 bpp screen with a 16x16 cursor and a
+    QuickDraw engine, a small processor in the FPGA that runs QuickDraw from
+    the commands written to the register $0D (veraqd.c runs the firmware of the
+    bitstream), no audio, no layers, no FX.  Again the same card: registers,
+    select latch, GeoRAM.  A board is the VERA, the VEBRA or the VERAQD.
 */
 
 #include "vice.h"
@@ -96,6 +103,8 @@ static char *vera_sdcard_name = NULL;
 static int vera_psg_volume = 100;
 static int vera_debug_level = 0;
 static int vera_vebra = 0;              /* VEBRA: the board with the blit-0.1 bitstream, no audio, no FX */
+static int vera_veraqd = 0;             /* VERAQD: the board with the qd-0.1 bitstream (QuickDraw engine), no audio, no FX */
+static char *vera_qd_firmware = NULL;   /* the hex file of tools/qdasm.py for the engine ("" : the built-in one) */
 
 /* runtime */
 static int vera_initialized = 0;        /* vera_init(): alarm and IRQ line exist */
@@ -337,6 +346,22 @@ int vera_cart_is_vebra(void)
     return vera_vebra;
 }
 
+int vera_cart_is_veraqd(void)
+{
+    return vera_veraqd;
+}
+
+/* the name of the board, for the logs, the window and the monitor */
+static const char *vera_board_name(void)
+{
+    return vera_veraqd ? "VERAQD" : vera_vebra ? "VEBRA" : "VERA";
+}
+
+const char *vera_cart_board_name(void)
+{
+    return vera_board_name();
+}
+
 /* The card carries a GeoRAM of 256 KB: window $de00-$deff, registers
    exactly at $dffe/$dfff (no mirrors: the VERA latch is at $dffd), with
    VERA at $df00-$df1f.  Always active, independent of the latch.  Enabled
@@ -357,7 +382,7 @@ static void vera_georam(int on)
         if (!en) {
             if (resources_set_int("GEORAM", 1) == 0) {
                 vera_georam_on = 1;
-                log_message(vera_log, "GeoRAM %d KB of the %s card enabled", VERA_GEORAM_KB, vera_vebra ? "VEBRA" : "VERA");
+                log_message(vera_log, "GeoRAM %d KB of the %s card enabled", VERA_GEORAM_KB, vera_board_name());
             }
         }
     } else if (!on) {
@@ -385,12 +410,18 @@ static int set_vera_enabled(int value, void *param)
         vera_core_set_debuglevel(vera_debug_level);
         vera_core_set_psg_volume(vera_psg_volume);
         vera_core_set_vebra(vera_vebra);
-        vera_core_power_on(vera_vebra ? "C64 VEBRA card inserted" : "C64 VERA card inserted", VERA_CONFIG_MS);
+        vera_core_set_veraqd(vera_veraqd);
+        vera_core_set_veraqd_firmware(vera_qd_firmware);
+        if (vera_veraqd) {
+            vera_core_power_on("C64 VERAQD card inserted", VERA_CONFIG_MS);
+        } else {
+            vera_core_power_on(vera_vebra ? "C64 VEBRA card inserted" : "C64 VERA card inserted", VERA_CONFIG_MS);
+        }
         if (vera_sdcard_name != NULL && *vera_sdcard_name != '\0') {
             vera_core_sdcard_attach(vera_sdcard_name);
         }
         vera_enabled = 1;
-        vera_sound_chip.chip_enabled = vera_vebra ? 0 : 1;      /* the VEBRA has no audio */
+        vera_sound_chip.chip_enabled = (vera_vebra || vera_veraqd) ? 0 : 1;      /* the VEBRA and the VERAQD have no audio */
         sound_state_changed = TRUE;     /* open the output again, in stereo */
         if (vera_initialized) {
             vera_start();
@@ -422,25 +453,58 @@ static int set_vera_enabled(int value, void *param)
     return 0;
 }
 
-/* VERAVebra: the bitstream of the board.  Changing it with the card in is a
+/* VERAVebra, VERAQD: the bitstream of the board (VERA 48.0.1 when both are 0,
+   and never both 1: the one set last wins).  Changing it with the card in is a
    new FPGA configuration: the card is taken out and put in again (power-on:
    VRAM and registers are lost, as on the board). */
-static int set_vera_vebra(int val, void *param)
+static int vera_set_board(int vebra, int qd)
 {
-    int on = val ? 1 : 0;
     int old = vera_enabled;
 
-    if (on == vera_vebra) {
+    if (vebra == vera_vebra && qd == vera_veraqd) {
         return 0;
     }
     if (old) {
         set_vera_enabled(0, NULL);
     }
-    vera_vebra = on;
+    vera_vebra = vebra;
+    vera_veraqd = qd;
     if (old) {
         set_vera_enabled(1, NULL);
     }
     return 0;
+}
+
+static int set_vera_vebra(int val, void *param)
+{
+    int on = val ? 1 : 0;
+
+    return vera_set_board(on, on ? 0 : vera_veraqd);
+}
+
+static int set_vera_veraqd(int val, void *param)
+{
+    int on = val ? 1 : 0;
+
+    return vera_set_board(on ? 0 : vera_vebra, on);
+}
+
+/* VERAQDFirmware: another firmware for the engine (the hex file of tools/qdasm.py), used at the next power-on of the card */
+static int set_vera_qd_firmware(const char *name, void *param)
+{
+    util_string_set(&vera_qd_firmware, name);
+    return 0;
+}
+
+/* -veraqd: the card with the VERAQD bitstream; +veraqd: with the VERA one */
+static int cmdline_veraqd(const char *value, void *extra_param)
+{
+    int on = vice_ptr_to_int(extra_param);
+
+    if (resources_set_int("VERAQD", on) < 0) {
+        return -1;
+    }
+    return on ? resources_set_int("VERA", 1) : 0;
 }
 
 /* -vebra: the card with the VEBRA bitstream; +vebra: with the VERA one */
@@ -550,6 +614,8 @@ static int cmdline_vera_renderer(const char *value, void *extra_param)
 static const resource_string_t resources_string[] = {
     { "VERASDCardImage", "", RES_EVENT_NO, NULL,
       &vera_sdcard_name, set_vera_sdcard_name, NULL },
+    { "VERAQDFirmware", "", RES_EVENT_NO, NULL,
+      &vera_qd_firmware, set_vera_qd_firmware, NULL },
     RESOURCE_STRING_LIST_END
 };
 
@@ -560,6 +626,8 @@ static const resource_int_t resources_int[] = {
       &vera_base_address, set_vera_base, NULL },
     { "VERAVebra", 0, RES_EVENT_NO, NULL,
       &vera_vebra, set_vera_vebra, NULL },
+    { "VERAQD", 0, RES_EVENT_NO, NULL,
+      &vera_veraqd, set_vera_veraqd, NULL },
     { "VERAPSGVolume", 100, RES_EVENT_NO, NULL,
       &vera_psg_volume, set_vera_psg_volume, NULL },
     { "VERADebugLevel", 0, RES_EVENT_NO, NULL,
@@ -582,6 +650,8 @@ void vera_resources_shutdown(void)
     vera_core_shutdown();
     lib_free(vera_sdcard_name);
     vera_sdcard_name = NULL;
+    lib_free(vera_qd_firmware);
+    vera_qd_firmware = NULL;
 }
 
 static const cmdline_option_t cmdline_options[] =
@@ -598,6 +668,15 @@ static const cmdline_option_t cmdline_options[] =
     { "+vebra", CALL_FUNCTION, CMDLINE_ATTRIB_NONE,
       cmdline_vebra, (void *)0, NULL, NULL,
       NULL, "The card is the VERA with its 48.0.1 bitstream (default)" },
+    { "-veraqd", CALL_FUNCTION, CMDLINE_ATTRIB_NONE,
+      cmdline_veraqd, (void *)1, NULL, NULL,
+      NULL, "Enable the VERAQD: the VERA board with the qd-0.1 bitstream (1 bpp 640x480 screen with a cursor and a QuickDraw engine, a processor that runs QuickDraw from the commands written to the register $0D; no audio, no layers, no FX), with its GeoRAM 256 KB" },
+    { "+veraqd", CALL_FUNCTION, CMDLINE_ATTRIB_NONE,
+      cmdline_veraqd, (void *)0, NULL, NULL,
+      NULL, "The card is the VERA with its 48.0.1 bitstream (default)" },
+    { "-veraqdfw", SET_RESOURCE, CMDLINE_ATTRIB_NEED_ARGS,
+      NULL, NULL, "VERAQDFirmware", NULL,
+      "<Name>", "Firmware of the QuickDraw engine of the VERAQD: the hex file of tools/qdasm.py (the one of the bitstream is built in); used at the next power-on of the card" },
     { "-verabase", SET_RESOURCE, CMDLINE_ATTRIB_NEED_ARGS,
       NULL, NULL, "VERAbase", NULL,
       "<Base address>", "Base address of the VERA video card. (0xDF00: IO2 $DF00-$DF1F, default, with the GeoRAM 256 KB of the card; 0xDE00: IO1, no GeoRAM)" },
@@ -613,6 +692,16 @@ static const cmdline_option_t cmdline_options[] =
     { "-verarenderer", CALL_FUNCTION, CMDLINE_ATTRIB_NEED_ARGS,
       cmdline_vera_renderer, NULL, NULL, NULL,
       "<exact|fast|auto>", "VERA picture: exact = every line of every frame rendered as the chip does; fast = lines kept until something they show changes; auto (default) = exact while it costs at most half a frame on this PC and the emulator keeps up with real time, else fast (tried again every 10 s)" },
+    /* the same options under the name of the VERAQD (no -veraqdpsgvolume: it has no audio either) */
+    { "-veraqdbase", SET_RESOURCE, CMDLINE_ATTRIB_NEED_ARGS,
+      NULL, NULL, "VERAbase", NULL,
+      "<Base address>", "Base address of the VERAQD card, as -verabase. (0xDF00: IO2 $DF00-$DF1F, default, with the GeoRAM 256 KB of the card; 0xDE00: IO1, no GeoRAM)" },
+    { "-veraqdsdcard", SET_RESOURCE, CMDLINE_ATTRIB_NEED_ARGS,
+      NULL, NULL, "VERASDCardImage", NULL,
+      "<Name>", "Raw SD card image on the SPI port of the VERAQD, as -verasdcard" },
+    { "-veraqddebuglevel", SET_RESOURCE, CMDLINE_ATTRIB_NEED_ARGS,
+      NULL, NULL, "VERADebugLevel", NULL,
+      "<Level>", "Log level of the VERAQD emulation, as -veradebuglevel (0: errors, 1: events, 2: every register access)" },
     /* the same options under the name of the VEBRA: -vebra, -vebrabase, ... (no -vebrapsgvolume: it has no audio) */
     { "-vebrabase", SET_RESOURCE, CMDLINE_ATTRIB_NEED_ARGS,
       NULL, NULL, "VERAbase", NULL,
@@ -708,7 +797,7 @@ static int vera_dump(void)
 {
     int i;
 
-    mon_out("%s at $%04X, %s ($DFFD), IRQ %s\n", vera_vebra ? "VEBRA" : "VERA", (unsigned int)vera_base_address,
+    mon_out("%s at $%04X, %s ($DFFD), IRQ %s\n", vera_board_name(), (unsigned int)vera_base_address,
             vera_selected ? "selected" : "deselected", vera_irq_level ? "asserted" : "released");
     for (i = 0; i < VERA_CORE_REG_COUNT; i++) {
         mon_out("%s%02X", (i & 15) ? " " : (i ? "\n" : ""), vera_core_read(i, 1));
@@ -733,12 +822,15 @@ static int vera_dump(void)
    under its palette and its blitter; the state of a snapshot of 0.2 or older is of another size and
    is refused (the module is incompatible).
 
+   Since 0.4 it is version 3: it also holds the VERAQD mode and the state of its engine (processor,
+   FIFOs, cursor and colours); the state of a snapshot of 0.3 or older is refused the same way.
+
    The SD card image is not in the snapshot: VERASDCardImage stays as it is.
  */
 
 static const char snap_module_name[] = "CARTVERA";
 #define SNAP_MAJOR   0
-#define SNAP_MINOR   3
+#define SNAP_MINOR   4
 
 int vera_snapshot_write_module(snapshot_t *s)
 {
@@ -822,9 +914,10 @@ int vera_snapshot_read_module(snapshot_t *s)
             snapshot_set_error(SNAPSHOT_MODULE_INCOMPATIBLE);
             return -1;
         }
-        if (vera_core_is_vebra() != vera_vebra) {      /* the state is of the other bitstream: the card follows it */
+        if (vera_core_is_vebra() != vera_vebra || vera_core_is_veraqd() != vera_veraqd) {  /* the state is of another bitstream: the card follows it */
             vera_vebra = vera_core_is_vebra();
-            vera_sound_chip.chip_enabled = vera_vebra ? 0 : 1;
+            vera_veraqd = vera_core_is_veraqd();
+            vera_sound_chip.chip_enabled = (vera_vebra || vera_veraqd) ? 0 : 1;
             sound_state_changed = TRUE;
             if (vera_ui_enabled != NULL) {
                 vera_ui_enabled(1);

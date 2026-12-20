@@ -66,6 +66,8 @@
 #include "vera_core.h"
 #include "vera_video.h"
 #include "vebra_blit.h"
+#include "veraqd.h"
+#include "veraqd_fw.h"
 
 #if defined(_WIN32)
 #define fseeko fseeko64
@@ -152,6 +154,18 @@ static UBYTE vera_vram[VERA_VRAM_SIZE];
  * asks for it (vera_core_set_vebra() before the power-on); what differs is switched by
  * vebra_mode. */
 static int vebra_mode = FALSE;
+
+/* VERAQD is this same board loaded with the qd-0.1 bitstream (fpga-vera/qd-0.1 of VERA_ATARI_PBI): a
+ * 640x480 1 bpp display with a 16x16 cursor, the SD card and the registers of the others, and no
+ * layers, sprites, palette, audio or FX.  A small processor in the FPGA runs QuickDraw from the commands
+ * written to one register ($0D), through the same blitter as the VEBRA's (veraqd.h): the emulation
+ * runs the firmware of the bitstream.  vera_core_set_veraqd() selects it before the power-on;
+ * veraqd_mode is exclusive with vebra_mode. */
+static int veraqd_mode = FALSE;
+static char veraqd_fw_filename[1024] = "";              /* another firmware (the hex file of tools/qdasm.py) */
+static uint16_t veraqd_pm[VERAQD_PM_SIZE];              /* the firmware the engine loads at power-on */
+/* the two boards with a mono screen and no audio FIFO (the blit-0.1 and the qd-0.1 bitstreams) */
+#define MONO_BOARD (vebra_mode || veraqd_mode)
 
 /* VEBRA: vera_vram[] above $1FA00 is what the video shows there (the palette RAM and the
  * sprite attribute RAM), which only the CPU writes; the blitter reaches the RAM under them,
@@ -1186,7 +1200,7 @@ static void vera_update_irq(void)
 
 static void vera_audio_update_aflow(void)
 {
-    if (vebra_mode)                     /* no audio FIFO: bit 3 of ISR is the blitter's */
+    if (MONO_BOARD)                     /* no audio FIFO: bit 3 of ISR is the blitter's / the engine's */
     {
         vera_update_irq();
         return;
@@ -1418,6 +1432,167 @@ static UWORD vera_scanline_read_value(void)
     return (UWORD)((vera_scanline_raw + (VERA_COMPOSITE() ? 2u : 1u)) & 0x1FFu);
 }
 
+/* ------------------------------------------------------------------ */
+/* VERAQD: the qd-0.1 bitstream                                         */
+/* ------------------------------------------------------------------ */
+
+static VERAQD_t veraqd;
+
+/* the RAM of the engine and of its blitter is the whole VRAM (no palette, no sprite RAM) */
+static uint32_t veraqd_ram_read32(void *ctx, uint32_t waddr)
+{
+    ULONG a = ((ULONG)waddr << 2) & 0x1FFFCu;
+
+    (void)ctx;
+    return (uint32_t)vera_vram[a] | (uint32_t)vera_vram[a + 1] << 8 |
+           (uint32_t)vera_vram[a + 2] << 16 | (uint32_t)vera_vram[a + 3] << 24;
+}
+
+static void veraqd_ram_write(void *ctx, uint32_t waddr, unsigned lanes, uint8_t data)
+{
+    ULONG a = ((ULONG)waddr << 2) & 0x1FFFCu;
+    unsigned i;
+
+    (void)ctx;
+    for (i = 0; i < 4; i++)
+        if (lanes & (1u << i))
+            vera_vram[a + i] = data;
+}
+
+/* The firmware of the QDE: the one built in, or the hex file of tools/qdasm.py (-veraqd-fw / VERAQD_FW) */
+static void veraqd_load_firmware(void)
+{
+    unsigned i;
+
+    for (i = 0; i < VERAQD_PM_SIZE; i++)
+        veraqd_pm[i] = veraqd_fw[i];
+    if (veraqd_fw_filename[0] != '\0')
+    {
+        FILE *f = fopen(veraqd_fw_filename, "r");
+        unsigned v, n = 0;
+        uint16_t tmp[VERAQD_PM_SIZE];
+
+        memset(tmp, 0, sizeof(tmp));
+        if (f != NULL)
+        {
+            while (n < VERAQD_PM_SIZE && fscanf(f, "%x", &v) == 1)
+                tmp[n++] = (uint16_t)v;
+            fclose(f);
+        }
+        if (n >= 16)
+        {
+            memcpy(veraqd_pm, tmp, sizeof(veraqd_pm));
+            VERAX16_LOG(1, "VERAQD: firmware loaded from %s (%u words)", veraqd_fw_filename, n);
+        }
+        else
+        {
+            fprintf(stderr, "VERAQD: WARNING - cannot read the firmware '%s': using the built-in one\n",
+                    veraqd_fw_filename);
+        }
+    }
+}
+
+/* the engine and its blitter up to the time of the VERA clock (25 MHz, from the CPU cycles) */
+static void veraqd_sync(void)
+{
+    unsigned ev;
+
+    vera_time_sync();
+    veraqd.scan = vera_scanline_read_value();
+    ev = VERAQD_Run(&veraqd, vera_time_now);
+    if (ev & VERAQD_EV_VCTL)            /* OUT VCTL: the video output mode of DC_VIDEO */
+    {
+        vera_dc[0][0] = (UBYTE)(veraqd.vctl & 0x03);
+        veraqd.vctl_we = 0;
+        vera_video_version++;
+    }
+    if (ev & VERAQD_EV_IRQ)             /* the engine became idle (or ran OUT IRQ): ISR / IEN bit 3 */
+    {
+        vera_isr |= 0x08u;
+        vera_update_irq();
+    }
+}
+
+/* FPGA power-on: the engine starts at 0 and paints the gray desktop */
+static void veraqd_power_on(void)
+{
+    VEBRA_BLT_mem_t mem;
+
+    mem.ctx = NULL;
+    mem.read32 = veraqd_ram_read32;
+    mem.write = veraqd_ram_write;
+    vera_time_sync();
+    VERAQD_Init(&veraqd, &mem, veraqd_pm, vera_time_now, 0);
+}
+
+/* Reads of $09-$0C by DCSEL, and of $0D-$1D (the engine); returns FALSE for what is as in the VeraX16
+ * (top.v of the bitstream decodes $09-$0C by DCSEL 0, 2, 61, 62 and the rest reads the release). */
+static int veraqd_read_reg(int offset, int no_side_effects, UBYTE *out)
+{
+    int dcsel = (vera_ctrl >> 1) & 0x3F;
+
+    if (offset >= 0x09 && offset <= 0x0C)
+    {
+        int col = offset - 0x09;
+
+        if (dcsel == 0x00 && col == 0)
+            *out = (UBYTE)(vera_dc[0][0] & 0x03u);              /* the video output mode only */
+        else
+        if (dcsel == 0x02 && col == 0)
+            *out = (UBYTE)((fx_transparency_enabled << 7) | (fx_16bit_hop << 3) | (fx_4bit_mode << 2));
+        else
+        if (dcsel == 0x3E)                                      /* the family: 'Q', 'D', 'R', 'W' */
+            *out = (UBYTE)"QDRW"[col];
+        else
+        if (dcsel == 0x3D)                                      /* the engine: interface, capabilities, 0, 0 */
+            *out = (col == 0) ? (UBYTE)VERAQD_IFACE : (col == 1) ? (UBYTE)VERAQD_CAPS : 0x00u;
+        else
+            *out = (col == 0) ? (UBYTE)'V' : (col == 1) ? (UBYTE)VERAQD_VERSION_MAJOR :
+                   (col == 2) ? (UBYTE)VERAQD_VERSION_MINOR : (UBYTE)VERAQD_VERSION_BUILD;
+        return TRUE;
+    }
+    if (offset == 0x07)
+    {
+        *out = (UBYTE)(vera_isr & 0x0Bu);                       /* QDE, LINE, VSYNC: no AFLOW, no collisions */
+        return TRUE;
+    }
+    if (offset >= 0x0D && offset <= 0x1D)
+    {
+        *out = (offset == 0x1A) ? 0x00u : VERAQD_Read(&veraqd, (unsigned)offset, no_side_effects);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* Writes of $09-$0C, and $0D-$1D (the engine) */
+static int veraqd_write_reg(int offset, UBYTE byte, int dcsel)
+{
+    if (offset >= 0x09 && offset <= 0x0C)
+    {
+        if (dcsel == 0x00 && offset == 0x09)                    /* DC_VIDEO: the video output mode */
+        {
+            vera_dc[0][0] = (UBYTE)(byte & 0x03u);
+            vera_video_version++;
+        }
+        else
+        if (dcsel == 0x02 && offset == 0x09)                    /* FX_CTRL: transparent writes, 16-bit hop, 4-bit mode */
+        {
+            fx_transparency_enabled = (byte >> 7) & 1;
+            fx_16bit_hop = (byte >> 3) & 1;
+            fx_4bit_mode = (byte >> 2) & 1;
+        }
+        return TRUE;                                            /* no other register exists */
+    }
+    if (offset >= 0x0D && offset <= 0x1D)
+    {
+        if (offset != 0x1A)
+            VERAQD_Write(&veraqd, (unsigned)offset, byte);
+        vera_video_version++;                                   /* the cursor, the colours: the picture */
+        return TRUE;
+    }
+    return FALSE;
+}
+
 static int vera_midline_write_cost(int offset, int dcsel)
 {
     if (offset == 0x03 || offset == 0x04)
@@ -1524,7 +1699,7 @@ static void vera_maybe_trigger_line_irq(void)
         return;
 
     /* composer.v: interlaced = video_output_mode[1] (DC_VIDEO bit 1) */
-    if (!vebra_mode && (vera_dc[0][0] & 0x02u) != 0)
+    if (!MONO_BOARD && (vera_dc[0][0] & 0x02u) != 0)
     {
         if ((vera_scanline_raw >> 1) == (vera_irqline >> 1))
             vera_isr |= 0x02u;
@@ -1916,6 +2091,11 @@ static void vera_pcm_sync(void)
         vebra_sync();
         return;
     }
+    if (veraqd_mode)                    /* no audio: this is where the engine catches up with the time */
+    {
+        veraqd_sync();
+        return;
+    }
     vera_time_sync();
     if (vera_time_now - vera_pcm_done > 512ull * 100000u)
         vera_pcm_done = vera_time_now - 512ull * 100000u;   /* at most ~2 s at once */
@@ -1966,7 +2146,7 @@ static void vera_chip_reset(const char *caller)
 
     /* DC defaults */
     memset(vera_dc, 0, sizeof(vera_dc));
-    vera_dc[0][0] = vebra_mode ? 0x00 : 0x08;   /* DC_VIDEO: line_interlace_mode resets to 1 (top.v); VEBRA: video off until the desktop is painted */
+    vera_dc[0][0] = MONO_BOARD ? 0x00 : 0x08;   /* DC_VIDEO: line_interlace_mode resets to 1 (top.v); VEBRA: video off until the desktop is painted */
     vera_dc[0][1] = 128;    /* DC_HSCALE = 128 (1:1) */
     vera_dc[0][2] = 128;    /* DC_VSCALE = 128 (1:1) */
     /* DC secondary defaults (DCSEL=1 bank) */
@@ -2089,9 +2269,16 @@ static void vera_power_on(const char *caller, unsigned int config_ms)
         }
     }
 
+    if (veraqd_mode)
+        memset(vera_vram, 0, sizeof(vera_vram));        /* no palette RAM: the whole VRAM is the engine's */
     vera_chip_reset(caller);
     if (vebra_mode)
         vebra_power_on();
+    if (veraqd_mode)
+    {
+        veraqd_load_firmware();
+        veraqd_power_on();
+    }
     vera_start_config_delay(config_ms);
 
     /* a new chip: IRQ_N released, whatever the host did with the line */
@@ -2141,6 +2328,14 @@ static UBYTE vera_read_reg(int offset, int no_side_effects)
 
         vebra_sync();                   /* the blitter up to now: BUSY, ISR bit 3, the RAM */
         if (vebra_read_reg(offset, no_side_effects, &value))
+            return value;
+    }
+    if (veraqd_mode)
+    {
+        UBYTE value;
+
+        veraqd_sync();                  /* the engine up to now: BUSY, the answers, ISR bit 3, the RAM */
+        if (veraqd_read_reg(offset, no_side_effects, &value))
             return value;
     }
     if (offset == 0x07 || (offset >= 0x1B && offset <= 0x1D))
@@ -2347,7 +2542,7 @@ static int vera_write_changes_picture(int offset)
                     (fx_2bit_poke_mode && fx_addr1_mode != FX_MODE_NORMAL)) ? 1 : 0;
         ULONG addr = VERA_FULL_ADDR(port);
 
-        if (!vebra_mode && (addr & ~0x3Fu) == VERA_PSG_REG_BASE)
+        if (!MONO_BOARD && (addr & ~0x3Fu) == VERA_PSG_REG_BASE)
             return FALSE;
         /* FX writes reach at most the aligned 32-bit word (cache write) */
         addr &= 0x1FFFCu;
@@ -2362,6 +2557,8 @@ static void vera_write_reg(int offset, UBYTE byte)
 {
     if (vebra_mode)
         vebra_sync();                   /* the blitter up to now, with the old registers */
+    if (veraqd_mode)
+        veraqd_sync();                  /* the engine up to now, with the old registers */
     if (offset >= 0x1B && offset <= 0x1D)
         vera_pcm_sync();                /* the audio up to now, with the old settings */
     if (vera_write_changes_picture(offset))
@@ -2476,12 +2673,12 @@ static void vera_write_reg(int offset, UBYTE byte)
         break;
     case 0x06:
         vera_irqline = (vera_irqline & 0x00FFu) | (UWORD)((byte & 0x80u) << 1);
-        vera_ien = byte & 0x0Fu;
+        vera_ien = byte & (veraqd_mode ? 0x0Bu : 0x0Fu);        /* VERAQD: QDE, LINE, VSYNC */
         vera_update_irq();
         break;
     case 0x07:  /* ISR — writing 1 clears VSYNC/LINE/SPRCOL only (HDL: bits 2:0);
                  * AFLOW (bit 3) and the collision bits (7:4) are not clearable */
-        vera_isr &= (UBYTE)~(byte & (vebra_mode ? 0x0Fu : 0x07u));   /* VEBRA: bit 3 is the blitter's and clears */
+        vera_isr &= (UBYTE)~(byte & (MONO_BOARD ? 0x0Fu : 0x07u));   /* VEBRA, VERAQD: bit 3 is the blitter's / the engine's and clears */
         vera_update_irq();
         break;
     case 0x08:
@@ -2489,6 +2686,8 @@ static void vera_write_reg(int offset, UBYTE byte)
         break;
     default:
         if (vebra_mode && vebra_write_reg(offset, byte, dcsel))
+            break;
+        if (veraqd_mode && veraqd_write_reg(offset, byte, dcsel))
             break;
         /* DCSEL-muxed: offsets 0x09-0x0C */
         if (offset >= 0x09 && offset <= 0x0C)
@@ -2672,16 +2871,36 @@ void vera_core_power_on(const char *caller, unsigned int config_ms)
     vera_power_on(caller, config_ms);
 }
 
-/* The bitstream of the board: 0 = VERA 48.0.1, 1 = VEBRA (blit-0.1).  The host
- * sets it before vera_core_power_on(). */
+/* The bitstream of the board: 0 = VERA 48.0.1, 1 = VEBRA (blit-0.1), 2 = VERAQD (qd-0.1).
+ * The host sets it before vera_core_power_on(). */
 void vera_core_set_vebra(int vebra)
 {
     vebra_mode = vebra ? TRUE : FALSE;
+    if (vebra_mode)
+        veraqd_mode = FALSE;            /* two bitstreams of the same board: one at a time */
 }
 
 int vera_core_is_vebra(void)
 {
     return vebra_mode;
+}
+
+void vera_core_set_veraqd(int qd)
+{
+    veraqd_mode = qd ? TRUE : FALSE;
+    if (veraqd_mode)
+        vebra_mode = FALSE;
+}
+
+int vera_core_is_veraqd(void)
+{
+    return veraqd_mode;
+}
+
+/* another firmware for the engine of the VERAQD: the hex file of tools/qdasm.py (NULL or "": the one built in) */
+void vera_core_set_veraqd_firmware(const char *filename)
+{
+    snprintf(veraqd_fw_filename, sizeof(veraqd_fw_filename), "%s", filename != NULL ? filename : "");
 }
 
 UBYTE vera_core_read(int offset, int no_side_effects)
@@ -2792,8 +3011,21 @@ void vera_core_get_regsnap(VERA_RegSnap *s)
     memcpy(s->dc, vera_dc, sizeof(s->dc));
     memcpy(s->l0,  vera_l0,    7);
     memcpy(s->l1,  vera_l1,    7);
-    if (vebra_mode && (s->dc[0][0] & 0x03u) != 0x01u)
+    if (MONO_BOARD && (s->dc[0][0] & 0x03u) != 0x01u)
         s->dc[0][0] &= (UBYTE)~0x03u;   /* the VGA is the only output: any other mode is video off */
+}
+
+/* The picture of the VERAQD: what mono_video.v shows (the cursor signed, the words of VRAM) */
+void vera_core_get_qd_view(VERA_QDView *v)
+{
+    v->mode    = (UBYTE)(vera_dc[0][0] & 0x03u);
+    v->cur_en  = veraqd.cur_en;
+    v->cur_x   = (int)(veraqd.cur_x & 0x400u) ? (int)veraqd.cur_x - 0x800 : (int)veraqd.cur_x;
+    v->cur_y   = (int)(veraqd.cur_y & 0x400u) ? (int)veraqd.cur_y - 0x800 : (int)veraqd.cur_y;
+    v->cur_ptr = veraqd.cur_ptr;
+    v->col0    = veraqd.col0;
+    v->col1    = veraqd.col1;
+    v->fb_base = veraqd.fb_base;
 }
 
 const UBYTE *vera_core_get_vram_ptr(void)
@@ -3030,7 +3262,7 @@ vim:ts=4:sw=4:
 
 void vera_core_sound_mix(int16_t *buffer, int frames, unsigned int channels)
 {
-    if (vebra_mode)                     /* no audio: the codec pins are driven, silent */
+    if (MONO_BOARD)                     /* no audio: the codec pins are driven, silent */
         return;
     vera_sound_mix(buffer, frames * (int)channels, channels, 2);
 }
@@ -3045,7 +3277,7 @@ void vera_core_sound_mix(int16_t *buffer, int frames, unsigned int channels)
  * bus is dropped on load. */
 
 #define VERA_STATE_MAGIC   0x56455241u     /* "VERA" */
-#define VERA_STATE_VERSION 2u     /* 2: the VEBRA mode, its RAM under the palette and its blitter */
+#define VERA_STATE_VERSION 3u     /* 2: the VEBRA mode, its RAM under the palette and its blitter; 3: the VERAQD mode and its engine */
 
 typedef struct {
     UBYTE *buf;         /* NULL: only count */
@@ -3102,6 +3334,118 @@ static void vera_state_u32(VERA_StateIO *io, uint32_t *v)
         vera_state_u32((io), &v_); \
         if ((io)->load) (var) = (double)v_ / 1000000.0; \
     } while (0)
+
+/* the registers and the state of the blitter (the time is not saved) */
+static void vera_state_blt(VERA_StateIO *io, VEBRA_BLT_t *b)
+{
+
+    vera_state_bytes(io, &b->idx, 1);
+    vera_state_u32(io, &b->dst);
+    vera_state_u32(io, &b->src);
+    vera_state_bytes(io, &b->dbit, 1);
+    vera_state_bytes(io, &b->sbit, 1);
+    VERA_STATE_UINT(io, b->dpitch, uint16_t);
+    VERA_STATE_UINT(io, b->spitch, uint16_t);
+    VERA_STATE_UINT(io, b->wm1, uint16_t);
+    VERA_STATE_UINT(io, b->hm1, uint16_t);
+    vera_state_bytes(io, &b->rop, 1);
+    vera_state_bytes(io, &b->smode, 1);
+    vera_state_bytes(io, &b->rev, 1);
+    vera_state_bytes(io, &b->line, 1);
+    vera_state_bytes(io, &b->ymaj, 1);
+    vera_state_bytes(io, &b->k, 1);
+    vera_state_bytes(io, &b->phase, 1);
+    vera_state_u32(io, &b->pat);
+    VERA_STATE_INT(io, b->state);
+    vera_state_u32(io, &b->da);
+    vera_state_u32(io, &b->sa);
+    VERA_STATE_UINT(io, b->tot, uint16_t);
+    vera_state_bytes(io, &b->shamt, 1);
+    vera_state_bytes(io, &b->neg, 1);
+    VERA_STATE_UINT(io, b->nrm1, uint16_t);
+    vera_state_bytes(io, &b->lmask, 1);
+    vera_state_bytes(io, &b->rmask, 1);
+    VERA_STATE_UINT(io, b->cnt, uint16_t);
+    VERA_STATE_UINT(io, b->rows, uint16_t);
+    vera_state_bytes(io, &b->prow, 1);
+    vera_state_bytes(io, &b->first, 1);
+    vera_state_bytes(io, &b->prime, 1);
+    vera_state_bytes(io, &b->fun, 1);
+    vera_state_bytes(io, &b->m_cur, 1);
+    vera_state_bytes(io, &b->need_dst, 1);
+    vera_state_bytes(io, &b->fast, 1);
+    vera_state_bytes(io, &b->rowdone, 1);
+    vera_state_bytes(io, &b->wdata, 1);
+    VERA_STATE_UINT(io, b->lp, uint16_t);
+    vera_state_bytes(io, &b->lgo, 1);
+    vera_state_bytes(io, &b->lend, 1);
+    vera_state_bytes(io, &b->lact, 1);
+    vera_state_bytes(io, &b->minor, 1);
+    vera_state_bytes(io, &b->lb, 1);
+    vera_state_bytes(io, &b->held, 1);
+    vera_state_bytes(io, &b->nbyte, 1);
+    VERA_STATE_UINT(io, b->err, uint16_t);
+    vera_state_u32(io, &b->baddr);
+    vera_state_u32(io, &b->rdword);
+    vera_state_bytes(io, &b->done_pulse, 1);
+    VERA_STATE_INT(io, b->boot);
+}
+
+/* the engine of the VERAQD (veraqd.h): its processor, FIFOs and I/O unit, the cursor and colours, its blitter;
+ * the time is not saved and the RAM is the machine's (see vera_core_state_load) */
+static void vera_state_qd(VERA_StateIO *io, VERAQD_t *q)
+{
+    unsigned i;
+
+    vera_state_blt(io, &q->blt);
+    for (i = 0; i < VERAQD_PM_SIZE; i++)
+        VERA_STATE_UINT(io, q->pm[i], uint16_t);
+    for (i = 0; i < VERAQD_DM_SIZE; i++)
+        VERA_STATE_UINT(io, q->dm[i], uint16_t);
+    for (i = 0; i < 16; i++)
+        VERA_STATE_UINT(io, q->r[i], uint16_t);
+    for (i = 0; i < 8; i++)
+        VERA_STATE_UINT(io, q->stk[i], uint16_t);
+    VERA_STATE_UINT(io, q->pc, uint16_t);
+    VERA_STATE_UINT(io, q->mh, uint16_t);
+    VERA_STATE_INT(io, q->sp);
+    VERA_STATE_INT(io, q->z);
+    VERA_STATE_INT(io, q->n);
+    VERA_STATE_INT(io, q->c);
+    VERA_STATE_INT(io, q->v);
+    VERA_STATE_INT(io, q->halt);
+    VERA_STATE_INT(io, q->asleep);
+    VERA_STATE_INT(io, q->idle);
+    VERA_STATE_INT(io, q->nodesk);
+    VERA_STATE_UINT(io, q->fw_addr, unsigned);
+    VERA_STATE_UINT(io, q->fw_lo, unsigned);
+    vera_state_bytes(io, q->cmd, sizeof(q->cmd));
+    vera_state_bytes(io, q->res, sizeof(q->res));
+    VERA_STATE_UINT(io, q->cmd_wr, unsigned);
+    VERA_STATE_UINT(io, q->cmd_rd, unsigned);
+    VERA_STATE_UINT(io, q->res_wr, unsigned);
+    VERA_STATE_UINT(io, q->res_rd, unsigned);
+    vera_state_u32(io, &q->va);
+    VERA_STATE_INT(io, q->vinc);
+    vera_state_u32(io, &q->sa);
+    vera_state_u32(io, &q->ra);
+    VERA_STATE_UINT(io, q->sn, uint16_t);
+    VERA_STATE_UINT(io, q->rn, uint16_t);
+    VERA_STATE_UINT(io, q->rlim, uint16_t);
+    VERA_STATE_INT(io, q->rec);
+    VERA_STATE_INT(io, q->rov);
+    VERA_STATE_UINT(io, q->bidx, unsigned);
+    VERA_STATE_UINT(io, q->scan, uint16_t);
+    VERA_STATE_INT(io, q->cur_en);
+    VERA_STATE_UINT(io, q->cur_x, unsigned);
+    VERA_STATE_UINT(io, q->cur_y, unsigned);
+    vera_state_u32(io, &q->cur_ptr);
+    VERA_STATE_UINT(io, q->col0, uint16_t);
+    VERA_STATE_UINT(io, q->col1, uint16_t);
+    vera_state_u32(io, &q->fb_base);
+    VERA_STATE_INT(io, q->vctl);
+    VERA_STATE_INT(io, q->vctl_we);
+}
 
 static void vera_state_walk(VERA_StateIO *io)
 {
@@ -3207,60 +3551,11 @@ static void vera_state_walk(VERA_StateIO *io)
     VERA_STATE_INT(io, vebra_mode);
     VERA_STATE_INT(io, vebra_dc_video_written);
     vera_state_bytes(io, vebra_top, sizeof(vebra_top));
-    {
-        VEBRA_BLT_t *b = &vebra_blt;
+    vera_state_blt(io, &vebra_blt);
 
-        vera_state_bytes(io, &b->idx, 1);
-        vera_state_u32(io, &b->dst);
-        vera_state_u32(io, &b->src);
-        vera_state_bytes(io, &b->dbit, 1);
-        vera_state_bytes(io, &b->sbit, 1);
-        VERA_STATE_UINT(io, b->dpitch, uint16_t);
-        VERA_STATE_UINT(io, b->spitch, uint16_t);
-        VERA_STATE_UINT(io, b->wm1, uint16_t);
-        VERA_STATE_UINT(io, b->hm1, uint16_t);
-        vera_state_bytes(io, &b->rop, 1);
-        vera_state_bytes(io, &b->smode, 1);
-        vera_state_bytes(io, &b->rev, 1);
-        vera_state_bytes(io, &b->line, 1);
-        vera_state_bytes(io, &b->ymaj, 1);
-        vera_state_bytes(io, &b->k, 1);
-        vera_state_bytes(io, &b->phase, 1);
-        vera_state_u32(io, &b->pat);
-        VERA_STATE_INT(io, b->state);
-        vera_state_u32(io, &b->da);
-        vera_state_u32(io, &b->sa);
-        VERA_STATE_UINT(io, b->tot, uint16_t);
-        vera_state_bytes(io, &b->shamt, 1);
-        vera_state_bytes(io, &b->neg, 1);
-        VERA_STATE_UINT(io, b->nrm1, uint16_t);
-        vera_state_bytes(io, &b->lmask, 1);
-        vera_state_bytes(io, &b->rmask, 1);
-        VERA_STATE_UINT(io, b->cnt, uint16_t);
-        VERA_STATE_UINT(io, b->rows, uint16_t);
-        vera_state_bytes(io, &b->prow, 1);
-        vera_state_bytes(io, &b->first, 1);
-        vera_state_bytes(io, &b->prime, 1);
-        vera_state_bytes(io, &b->fun, 1);
-        vera_state_bytes(io, &b->m_cur, 1);
-        vera_state_bytes(io, &b->need_dst, 1);
-        vera_state_bytes(io, &b->fast, 1);
-        vera_state_bytes(io, &b->rowdone, 1);
-        vera_state_bytes(io, &b->wdata, 1);
-        VERA_STATE_UINT(io, b->lp, uint16_t);
-        vera_state_bytes(io, &b->lgo, 1);
-        vera_state_bytes(io, &b->lend, 1);
-        vera_state_bytes(io, &b->lact, 1);
-        vera_state_bytes(io, &b->minor, 1);
-        vera_state_bytes(io, &b->lb, 1);
-        vera_state_bytes(io, &b->held, 1);
-        vera_state_bytes(io, &b->nbyte, 1);
-        VERA_STATE_UINT(io, b->err, uint16_t);
-        vera_state_u32(io, &b->baddr);
-        vera_state_u32(io, &b->rdword);
-        vera_state_bytes(io, &b->done_pulse, 1);
-        VERA_STATE_INT(io, b->boot);
-    }
+    /* VERAQD: the mode and the engine */
+    VERA_STATE_INT(io, veraqd_mode);
+    vera_state_qd(io, &veraqd);
 }
 
 size_t vera_core_state_size(void)
@@ -3316,6 +3611,17 @@ int vera_core_state_load(const UBYTE *buf, size_t len)
         vebra_blt.mem.read32 = vebra_ram_read32;
         vebra_blt.mem.write = vebra_ram_write;
         vebra_blt.now = vera_time_now;
+    }
+
+    /* VERAQD: the engine and its blitter go on from now, on the RAM of this machine */
+    if (veraqd_mode)
+    {
+        veraqd.blt.mem.ctx = NULL;
+        veraqd.blt.mem.read32 = veraqd_ram_read32;
+        veraqd.blt.mem.write = veraqd_ram_write;
+        veraqd.mem = veraqd.blt.mem;
+        veraqd.blt.now = vera_time_now;
+        veraqd.now = vera_time_now;
     }
 
     /* the picture is all new, the IRQ line follows ISR & IEN */

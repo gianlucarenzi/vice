@@ -251,6 +251,9 @@ libc64commoncart_a_SOURCES = \
 	vera_video.h \
 	vebra_blit.c \
 	vebra_blit.h \
+	veraqd.c \
+	veraqd.h \
+	veraqd_fw.h \
 	ethernetcart.c \
 	ethernetcart.h \
 	georam.c \

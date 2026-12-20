@@ -52,6 +52,26 @@ void vera_core_power_on(const char *caller, unsigned int config_ms);
 void vera_core_set_vebra(int vebra);
 int vera_core_is_vebra(void);
 
+/* The VERAQD: the same board with the qd-0.1 bitstream (a 640x480 1 bpp screen with a cursor and a
+   QuickDraw engine, a processor that runs QuickDraw from the commands written to the register $0D; no
+   audio, no layers, no FX).  Also before vera_core_power_on(); a board is the VERA, the VEBRA or the
+   VERAQD, the last one set wins.  The engine runs the firmware of the bitstream, built in (veraqd_fw.h),
+   or the hex file of tools/qdasm.py named here. */
+void vera_core_set_veraqd(int qd);
+int vera_core_is_veraqd(void);
+void vera_core_set_veraqd_firmware(const char *filename);
+
+/* The picture of the VERAQD: a bitmap of 640x480 pixels at 1 bpp from word fb_base * 4 of the VRAM, 80
+   bytes a row, bit 7 the leftmost pixel; 0 = col0, 1 = col1 (12 bit RGB); and a cursor of 16x16 whose
+   image and mask (32 bytes each) are at word cur_ptr * 4; output only when mode == 1. */
+typedef struct {
+    UBYTE mode;
+    int cur_en, cur_x, cur_y;
+    unsigned cur_ptr, col0, col1, fb_base;
+} VERA_QDView;
+
+void vera_core_get_qd_view(VERA_QDView *v);
+
 /* register access, offset 0..31 */
 UBYTE vera_core_read(int offset, int no_side_effects);
 void vera_core_write(int offset, UBYTE byte);
