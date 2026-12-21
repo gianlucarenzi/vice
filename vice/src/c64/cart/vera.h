@@ -41,7 +41,7 @@ int vera_cmdline_options_init(void);
 
 int vera_cart_enabled(void);
 int vera_cart_is_vebra(void);      /* the card is the VEBRA (blit-0.1 bitstream), not the VERA */
-int vera_cart_is_veraqd(void);     /* the card is the VERAQD (qd-0.1 bitstream, the QuickDraw engine) */
+int vera_cart_is_veraqd(void);     /* the card is the VERAQD (qd bitstream, the QuickDraw engine) */
 const char *vera_cart_board_name(void);    /* "VERA", "VEBRA" or "VERAQD" */
 int vera_enable(void);
 int vera_disable(void);

@@ -8,7 +8,7 @@ selected by the user:
   with `-verabase`), 25 MHz FPGA, audio, FX, layers and sprites.
 - **VEBRA** (`blit-0.1` bitstream): fixed 640x480 1 bpp screen, power-on desktop and
   a 2D blitter in `$1B-$1D`, no audio, no FX except `FX_CTRL`.
-- **VERAQD** (`qd-0.1` bitstream): fixed 640x480 1 bpp screen with a 16x16 hardware
+- **VERAQD** (`qd` bitstream): fixed 640x480 1 bpp screen with a 16x16 hardware
   cursor and a QuickDraw engine, a small programmable 16 bit processor (the QDE) that
   runs QuickDraw from the command stream written to `$0D`. It has a power-on desktop,
   no audio, no layers, no sprites, no palette; FX only has `FX_CTRL`.
@@ -36,13 +36,13 @@ and the per-board names read as the `VERA` ones. The GTK3 settings page has a ch
 box for each board.
 
 In the VERAQD the window is titled `VERAQD [C64]` and the discovery registers read
-DCSEL 63 `'V',0,1,1`, DCSEL 62 `'QDRW'`, DCSEL 61 interface 1, capabilities `$FF`.
+DCSEL 63 `'V',0,2,0`, DCSEL 62 `'QDRW'`, DCSEL 61 interface 1, capabilities `$FF`.
 The engine is `src/c64/cart/veraqd.c/.h/.veraqd_fw.h`, the same files as in atari800
 and a2emu (only the license header differs). It is a clock-by-clock port of
-`qde_core.v` and `qde_sys.v` of `fpga-vera/qd-0.1`, it runs the real firmware of the
+`qde_core.v` and `qde_sys.v` of `fpga-vera/qd`, it runs the real firmware of the
 bitstream (3628 words), and it includes the pictures (`REC_BEGIN`, `REC_END`,
 `EXEC_LIST`). Registers, commands and formats are in
-`Documentation/VERA-QD-0.1-Programmers-Reference.md` of the VERA_ATARI_PBI repository.
+`Documentation/VERA-QD-Programmers-Reference.md` of the VERA_ATARI_PBI repository.
 
 ## Tests
 

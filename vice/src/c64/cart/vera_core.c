@@ -155,7 +155,7 @@ static UBYTE vera_vram[VERA_VRAM_SIZE];
  * vebra_mode. */
 static int vebra_mode = FALSE;
 
-/* VERAQD is this same board loaded with the qd-0.1 bitstream (fpga-vera/qd-0.1 of VERA_ATARI_PBI): a
+/* VERAQD is this same board loaded with the qd bitstream (fpga-vera/qd of VERA_ATARI_PBI): a
  * 640x480 1 bpp display with a 16x16 cursor, the SD card and the registers of the others, and no
  * layers, sprites, palette, audio or FX.  A small processor in the FPGA runs QuickDraw from the commands
  * written to one register ($0D), through the same blitter as the VEBRA's (veraqd.h): the emulation
@@ -164,7 +164,7 @@ static int vebra_mode = FALSE;
 static int veraqd_mode = FALSE;
 static char veraqd_fw_filename[1024] = "";              /* another firmware (the hex file of tools/qdasm.py) */
 static uint16_t veraqd_pm[VERAQD_PM_SIZE];              /* the firmware the engine loads at power-on */
-/* the two boards with a mono screen and no audio FIFO (the blit-0.1 and the qd-0.1 bitstreams) */
+/* the two boards with a mono screen and no audio FIFO (the blit-0.1 and the qd bitstreams) */
 #define MONO_BOARD (vebra_mode || veraqd_mode)
 
 /* VEBRA: vera_vram[] above $1FA00 is what the video shows there (the palette RAM and the
@@ -1433,7 +1433,7 @@ static UWORD vera_scanline_read_value(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* VERAQD: the qd-0.1 bitstream                                         */
+/* VERAQD: the qd bitstream                                         */
 /* ------------------------------------------------------------------ */
 
 static VERAQD_t veraqd;
@@ -2871,7 +2871,7 @@ void vera_core_power_on(const char *caller, unsigned int config_ms)
     vera_power_on(caller, config_ms);
 }
 
-/* The bitstream of the board: 0 = VERA 48.0.1, 1 = VEBRA (blit-0.1), 2 = VERAQD (qd-0.1).
+/* The bitstream of the board: 0 = VERA 48.0.1, 1 = VEBRA (blit-0.1), 2 = VERAQD (qd).
  * The host sets it before vera_core_power_on(). */
 void vera_core_set_vebra(int vebra)
 {

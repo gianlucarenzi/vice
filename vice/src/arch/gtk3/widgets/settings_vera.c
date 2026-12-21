@@ -152,7 +152,7 @@ GtkWidget *settings_vera_widget_create(GtkWidget *parent)
     gtk_grid_attach(GTK_GRID(options_grid), vebra, 0, 4, 2, 1);
 
     veraqd = vice_gtk3_resource_check_button_new("VERAQD",
-                                                 "VERAQD (qd-0.1 bitstream: QuickDraw engine, 1 bpp, cursor, no audio, no FX; the card is reset)");
+                                                 "VERAQD (qd bitstream: QuickDraw engine, 1 bpp, cursor, no audio, no FX; the card is reset)");
     gtk_grid_attach(GTK_GRID(options_grid), veraqd, 0, 5, 2, 1);
 
     g_signal_connect(G_OBJECT(vebra), "toggled", G_CALLBACK(on_board_toggled), veraqd);

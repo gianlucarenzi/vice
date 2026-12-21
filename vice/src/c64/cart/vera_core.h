@@ -52,7 +52,7 @@ void vera_core_power_on(const char *caller, unsigned int config_ms);
 void vera_core_set_vebra(int vebra);
 int vera_core_is_vebra(void);
 
-/* The VERAQD: the same board with the qd-0.1 bitstream (a 640x480 1 bpp screen with a cursor and a
+/* The VERAQD: the same board with the qd bitstream (a 640x480 1 bpp screen with a cursor and a
    QuickDraw engine, a processor that runs QuickDraw from the commands written to the register $0D; no
    audio, no layers, no FX).  Also before vera_core_power_on(); a board is the VERA, the VEBRA or the
    VERAQD, the last one set wins.  The engine runs the firmware of the bitstream, built in (veraqd_fw.h),

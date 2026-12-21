@@ -49,7 +49,7 @@
     (vebra_blit.c).  The card is the same: the registers, the select latch
     and the GeoRAM of 256 KB.
 
-    VERAQD: the same board with the qd-0.1 bitstream, selected with -veraqd
+    VERAQD: the same board with the qd bitstream, selected with -veraqd
     (resource VERAQD): a 640x480 1 bpp screen with a 16x16 cursor and a
     QuickDraw engine, a small processor in the FPGA that runs QuickDraw from
     the commands written to the register $0D (veraqd.c runs the firmware of the
@@ -103,7 +103,7 @@ static char *vera_sdcard_name = NULL;
 static int vera_psg_volume = 100;
 static int vera_debug_level = 0;
 static int vera_vebra = 0;              /* VEBRA: the board with the blit-0.1 bitstream, no audio, no FX */
-static int vera_veraqd = 0;             /* VERAQD: the board with the qd-0.1 bitstream (QuickDraw engine), no audio, no FX */
+static int vera_veraqd = 0;             /* VERAQD: the board with the qd bitstream (QuickDraw engine), no audio, no FX */
 static char *vera_qd_firmware = NULL;   /* the hex file of tools/qdasm.py for the engine ("" : the built-in one) */
 
 /* runtime */
@@ -670,7 +670,7 @@ static const cmdline_option_t cmdline_options[] =
       NULL, "The card is the VERA with its 48.0.1 bitstream (default)" },
     { "-veraqd", CALL_FUNCTION, CMDLINE_ATTRIB_NONE,
       cmdline_veraqd, (void *)1, NULL, NULL,
-      NULL, "Enable the VERAQD: the VERA board with the qd-0.1 bitstream (1 bpp 640x480 screen with a cursor and a QuickDraw engine, a processor that runs QuickDraw from the commands written to the register $0D; no audio, no layers, no FX), with its GeoRAM 256 KB" },
+      NULL, "Enable the VERAQD: the VERA board with the qd bitstream (1 bpp 640x480 screen with a cursor and a QuickDraw engine, a processor that runs QuickDraw from the commands written to the register $0D; no audio, no layers, no FX), with its GeoRAM 256 KB" },
     { "+veraqd", CALL_FUNCTION, CMDLINE_ATTRIB_NONE,
       cmdline_veraqd, (void *)0, NULL, NULL,
       NULL, "The card is the VERA with its 48.0.1 bitstream (default)" },
