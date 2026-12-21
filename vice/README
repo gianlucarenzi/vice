@@ -29,6 +29,8 @@
  Win32, macOS, Haiku and for most Unix systems provided with the X Window
  System version 11, R5 or later.
 
+ The VERA, VEBRA and VERAQD card of the C64 is described in doc/VERA.md.
+
  The following programs are included:
 
    - x64sc, a C64 emulator focused on accuracy;
