@@ -46,16 +46,9 @@ extern int vera_core_enabled;
    not driven for config_ms milliseconds (the iCE40 loads its bitstream) */
 void vera_core_power_on(const char *caller, unsigned int config_ms);
 
-/* The bitstream of the board: 0 = VERA 48.0.1 (default), 1 = VEBRA (blit-0.1:
-   1 bpp blitter, power-on desktop, no audio, no FX).  Set it before
-   vera_core_power_on(). */
-void vera_core_set_vebra(int vebra);
-int vera_core_is_vebra(void);
-
 /* The VERAQD: the same board with the qd bitstream (a 640x480 1 bpp screen with a cursor and a
    QuickDraw engine, a processor that runs QuickDraw from the commands written to the register $0D; no
-   audio, no layers, no FX).  Also before vera_core_power_on(); a board is the VERA, the VEBRA or the
-   VERAQD, the last one set wins.  The engine runs the firmware of the bitstream, built in (veraqd_fw.h),
+   audio, no layers, no FX).  Also before vera_core_power_on().  The engine runs the firmware of the bitstream, built in (veraqd_fw.h),
    or the hex file of tools/qdasm.py named here. */
 void vera_core_set_veraqd(int qd);
 int vera_core_is_veraqd(void);

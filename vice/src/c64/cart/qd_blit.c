@@ -1,44 +1,17 @@
 /*
- * vebra_blit.c - the 1 bpp blitter and the power-on desktop of the VEBRA
- *                (VERA bitstream blit-0.1), as a clocked state machine
+ * qd_blit.c - the 1 bpp blitter of the qd bitstream, as a clocked state machine
  *
- * A port of fpga-vera/blit-0.1/src/blitter.v and boot_desktop.v.  The case of
- * VEBRA_BLT_Step() is the case of the HDL state machine: the same states, in the
- * same order, doing the same reads and writes of the RAM.  The clocks are
- * counted as the HDL spends them with a RAM that always answers at once
- * (strobe in one clock, ack in the next): a state takes one clock, a state that
- * waits for the RAM takes two.  Nothing here knows of the contention with the
- * video and the CPU, which on the real board adds a few percent.
+ * A port of blitter.v, state by state: it reads and writes the VRAM in the same
+ * order as the HDL and takes the same number of 25 MHz clocks (no RAM
+ * contention), so the results of a blit that overlaps its own source, and the
+ * time BUSY stays up, are those of the chip.
+ * Documentation/VERA-QD-Programmers-Reference.md of VERA_ATARI_PBI describes
+ * the registers.
  *
- * See vebra_blit.h.
- *
- * The same file as src/vebra_blit.c of the atari800 of the VERA_ATARI_PBI
- * project (the VEBRA in the PBI card of the Atari), used here for the VEBRA on
- * the expansion port of the C64.
- *
- * Written by
- *  Gianluca Renzi <gianlucarenzi@eurek.it>
- *
- * This file is part of VICE, the Versatile Commodore Emulator.
- * See README for copyright notice.
- *
- *  This program is free software; you can redistribute it and/or modify
- *  it under the terms of the GNU General Public License as published by
- *  the Free Software Foundation; either version 2 of the License, or
- *  (at your option) any later version.
- *
- *  This program is distributed in the hope that it will be useful,
- *  but WITHOUT ANY WARRANTY; without even the implied warranty of
- *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- *  GNU General Public License for more details.
- *
- *  You should have received a copy of the GNU General Public License
- *  along with this program; if not, write to the Free Software
- *  Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA
- *  02111-1307  USA.
+ * Pure C: no VICE headers, so that it can be tested alone.
  */
 
-#include "vebra_blit.h"
+#include "qd_blit.h"
 
 #include <string.h>
 
@@ -55,7 +28,7 @@ enum {
 /* ---------------------------------------------------------------------- */
 
 /* A write to the blitter register idx, from the CPU window or from a list */
-static void reg_write(VEBRA_BLT_t *b, unsigned idx, uint8_t v)
+static void reg_write(QD_BLT_t *b, unsigned idx, uint8_t v)
 {
     switch (idx) {
     case 0x00: b->dst = (b->dst & 0x1FF00u) | v; break;
@@ -90,7 +63,7 @@ static void reg_write(VEBRA_BLT_t *b, unsigned idx, uint8_t v)
     }
 }
 
-static uint8_t reg_read(const VEBRA_BLT_t *b, unsigned idx)
+static uint8_t reg_read(const QD_BLT_t *b, unsigned idx)
 {
     switch (idx) {
     case 0x00: return (uint8_t)b->dst;
@@ -124,13 +97,13 @@ static uint8_t reg_read(const VEBRA_BLT_t *b, unsigned idx)
 /* the access of the state machine to the RAM                              */
 /* ---------------------------------------------------------------------- */
 
-static void bus_read(VEBRA_BLT_t *b, uint32_t addr)
+static void bus_read(QD_BLT_t *b, uint32_t addr)
 {
     b->baddr  = addr & A17;
     b->rdword = b->mem.read32(b->mem.ctx, b->baddr >> 2);
 }
 
-static uint8_t rd_lane(const VEBRA_BLT_t *b)
+static uint8_t rd_lane(const QD_BLT_t *b)
 {
     return (uint8_t)(b->rdword >> (8 * (b->baddr & 3)));
 }
@@ -147,18 +120,18 @@ static uint8_t rop8(unsigned tt, uint8_t s, uint8_t d)
 /* derived values (the wires of blitter.v)                                 */
 /* ---------------------------------------------------------------------- */
 
-static int is_copy(const VEBRA_BLT_t *b) { return (b->smode & 2) && !b->line; }
-static unsigned dbx(const VEBRA_BLT_t *b) { return b->line ? b->lb : b->dbit; }
-static unsigned nbm1(const VEBRA_BLT_t *b) { return (b->tot >> 3) & 0x3FF; }
-static int extra(const VEBRA_BLT_t *b) { return is_copy(b) && b->shamt != 0; }
-static int dst_indep(const VEBRA_BLT_t *b)
+static int is_copy(const QD_BLT_t *b) { return (b->smode & 2) && !b->line; }
+static unsigned dbx(const QD_BLT_t *b) { return b->line ? b->lb : b->dbit; }
+static unsigned nbm1(const QD_BLT_t *b) { return (b->tot >> 3) & 0x3FF; }
+static int extra(const QD_BLT_t *b) { return is_copy(b) && b->shamt != 0; }
+static int dst_indep(const QD_BLT_t *b)
 {
     return ((b->rop & 1) == ((b->rop >> 1) & 1)) && (((b->rop >> 2) & 1) == ((b->rop >> 3) & 1));
 }
 static uint32_t sx16(uint16_t v) { return (uint32_t)(int32_t)(int16_t)v & A17; }
 
 /* write mask of the byte at (cnt, first) */
-static uint8_t m_comb(const VEBRA_BLT_t *b)
+static uint8_t m_comb(const QD_BLT_t *b)
 {
     int is_last = (b->cnt == 0);
     int pos_left = b->rev ? is_last : b->first;
@@ -166,7 +139,7 @@ static uint8_t m_comb(const VEBRA_BLT_t *b)
     return (uint8_t)((pos_left ? b->lmask : 0xFF) & (pos_right ? b->rmask : 0xFF));
 }
 
-static int fast_comb(const VEBRA_BLT_t *b)
+static int fast_comb(const QD_BLT_t *b)
 {
     int aligned = b->rev ? ((b->da & 3) == 3) : ((b->da & 3) == 0);
     return !is_copy(b) && dst_indep(b) && m_comb(b) == 0xFF && aligned && (b->cnt >> 2) != 0;
@@ -176,24 +149,24 @@ static int fast_comb(const VEBRA_BLT_t *b)
 /* issue_*: the tasks of blitter.v                                         */
 /* ---------------------------------------------------------------------- */
 
-static void issue_src(VEBRA_BLT_t *b)
+static void issue_src(QD_BLT_t *b)
 {
     bus_read(b, b->sa);
     b->sa = (b->sa + (b->rev ? A17 : 1u)) & A17;
 }
 
-static void issue_dst(VEBRA_BLT_t *b)
+static void issue_dst(QD_BLT_t *b)
 {
     bus_read(b, b->da);
 }
 
-static void issue_pat(VEBRA_BLT_t *b)
+static void issue_pat(QD_BLT_t *b)
 {
     bus_read(b, (b->pat << 3) | b->prow);
     b->prow = (b->prow + 1) & 7;
 }
 
-static void issue_wr(VEBRA_BLT_t *b, uint8_t d)
+static void issue_wr(QD_BLT_t *b, uint8_t d)
 {
     int is_last = (b->cnt == 0);
     uint8_t m = b->m_cur;
@@ -212,7 +185,7 @@ static void issue_wr(VEBRA_BLT_t *b, uint8_t d)
 /* one state of the machine; returns the clocks it takes                   */
 /* ---------------------------------------------------------------------- */
 
-static int step(VEBRA_BLT_t *b)
+static int step(QD_BLT_t *b)
 {
     switch (b->state) {
 
@@ -446,13 +419,13 @@ static int step(VEBRA_BLT_t *b)
 }
 
 /* ---------------------------------------------------------------------- */
-/* the window of the CPU, and the one of the desktop                       */
+/* the window of the CPU                                                    */
 /* ---------------------------------------------------------------------- */
 
-static int busy(const VEBRA_BLT_t *b) { return b->state != S_IDLE; }
+static int busy(const QD_BLT_t *b) { return b->state != S_IDLE; }
 
-/* the writes of the CPU window; the desktop makes the same ones */
-static void win_write(VEBRA_BLT_t *b, unsigned reg, uint8_t v)
+/* the writes of the CPU window */
+static void win_write(QD_BLT_t *b, unsigned reg, uint8_t v)
 {
     switch (reg) {
     case 0x1B:
@@ -483,97 +456,44 @@ static void win_write(VEBRA_BLT_t *b, unsigned reg, uint8_t v)
     }
 }
 
-void VEBRA_BLT_Write(VEBRA_BLT_t *b, unsigned reg, uint8_t value)
+void QD_BLT_Write(QD_BLT_t *b, unsigned reg, uint8_t value)
 {
-    if (b->boot) return;                            /* BUSY until the desktop is painted: the CPU is ignored */
     win_write(b, reg, value);
 }
 
-uint8_t VEBRA_BLT_Read(VEBRA_BLT_t *b, unsigned reg)
+uint8_t QD_BLT_Read(QD_BLT_t *b, unsigned reg)
 {
     switch (reg) {
     case 0x1B:
         return b->idx;
     case 0x1C: {
         uint8_t v = reg_read(b, b->idx);
-        if (!b->boot) b->idx = (b->idx + 1) & 63;   /* every read steps the index, BUSY or not */
+        b->idx = (b->idx + 1) & 63;                 /* every read steps the index, BUSY or not */
         return v;
     }
     case 0x1D:
-        return VEBRA_BLT_Busy(b) ? 0x80 : 0x00;
+        return QD_BLT_Busy(b) ? 0x80 : 0x00;
     default:
         return 0;
     }
 }
 
-int VEBRA_BLT_Busy(const VEBRA_BLT_t *b)
+int QD_BLT_Busy(const QD_BLT_t *b)
 {
-    return busy(b) || b->boot != 0;
-}
-
-/* ---------------------------------------------------------------------- */
-/* power-on desktop (boot_desktop.v)                                       */
-/* ---------------------------------------------------------------------- */
-
-/* the 19 values of blitter registers 00-12 of the first blit */
-static uint8_t boot_regval(unsigned i)
-{
-    switch (i) {
-    case 8:  return 0xA0;                           /* DPITCH = 160: every second row */
-    case 12: return 0x7F;                           /* WM1 = 639 */
-    case 13: return 0x02;
-    case 14: return 0xEF;                           /* HM1 = 239: 240 rows */
-    case 16: return 0x0C;                           /* ROP = copy */
-    case 18: return 0xAA;                           /* K */
-    default: return 0x00;
-    }
-}
-
-/* One phase of the desktop, with the blitter idle: the writes the module makes through the
- * window (a write every 2 clocks), then GO; and at the end of the second blit it is done. */
-static unsigned boot_phase(VEBRA_BLT_t *b)
-{
-    unsigned i;
-
-    switch (b->boot) {
-    case 1:
-        win_write(b, 0x1B, 0x00);
-        for (i = 0; i < 19; i++) win_write(b, 0x1C, boot_regval(i));
-        win_write(b, 0x1D, 0x01);
-        b->now += 2 * 21;
-        b->boot = 2;
-        break;
-    case 2:
-        b->boot = 3;
-        break;
-    case 3:
-        win_write(b, 0x1B, 0x00);
-        win_write(b, 0x1C, 0x50);                   /* DST = 80: row 1 */
-        win_write(b, 0x1B, 0x12);
-        win_write(b, 0x1C, 0x55);                   /* K */
-        win_write(b, 0x1D, 0x01);
-        b->now += 2 * 5;
-        b->boot = 4;
-        break;
-    default:
-        b->boot = 0;
-        return VEBRA_BLT_EV_BOOT;
-    }
-    return 0;
+    return busy(b);
 }
 
 /* ---------------------------------------------------------------------- */
 
-void VEBRA_BLT_Init(VEBRA_BLT_t *b, const VEBRA_BLT_mem_t *mem, uint64_t now)
+void QD_BLT_Init(QD_BLT_t *b, const QD_BLT_mem_t *mem, uint64_t now)
 {
     memset(b, 0, sizeof *b);
     b->mem  = *mem;
     b->now  = now;
     b->rop  = 0x0C;
-    b->boot = 1;
 }
 
-unsigned VEBRA_BLT_Run(VEBRA_BLT_t *b, uint64_t until)
+unsigned QD_BLT_Run(QD_BLT_t *b, uint64_t until)
 {
     unsigned ev = 0;
 
@@ -583,11 +503,8 @@ unsigned VEBRA_BLT_Run(VEBRA_BLT_t *b, uint64_t until)
             b->now += (uint64_t)step(b);
             if (b->done_pulse) {
                 b->done_pulse = 0;
-                if (!b->boot) ev |= VEBRA_BLT_EV_DONE;   /* no interrupt for the desktop */
+                ev |= QD_BLT_EV_DONE;
             }
-        } else if (b->boot) {
-            if (b->now >= until) break;
-            ev |= boot_phase(b);
         } else {
             if (b->now < until) b->now = until;
             break;

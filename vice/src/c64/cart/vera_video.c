@@ -489,9 +489,8 @@ void VERA_VIDEO_SpriteDrawCounts(const UBYTE *vram, int ly, UBYTE draw_n[128])
     int i;
 
     memset(draw_n, 0, 128);
-    /* sprite_renderer.v of the VEBRA looks at a sprite every third clock (the attribute RAM goes
-     * through registers: 3 phases), the one of the VERA 48.0.1 every clock */
-    const unsigned int step = vera_core_is_vebra() ? 3u : 1u;
+    /* sprite_renderer.v of the VERA 48.0.1 looks at a sprite every clock */
+    const unsigned int step = 1u;
 
     for (i = 0; i < 128 && tf < SPRITE_CLOCKS; i++, tf += step) {
         ULONG addr = 0x1FC00u + (ULONG)i * 8u;

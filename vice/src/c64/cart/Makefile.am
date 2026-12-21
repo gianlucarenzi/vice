@@ -249,8 +249,8 @@ libc64commoncart_a_SOURCES = \
 	vera_core.h \
 	vera_video.c \
 	vera_video.h \
-	vebra_blit.c \
-	vebra_blit.h \
+	qd_blit.c \
+	qd_blit.h \
 	veraqd.c \
 	veraqd.h \
 	veraqd_fw.h \
